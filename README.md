@@ -1,8 +1,13 @@
-# x-tractor
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="X-Tractor" width="480">
+  </picture>
+</h1>
 
 **Download videos and images from X (Twitter) without X Premium.**
 
-X lets anyone watch a video, but actually saving it is locked behind an X Premium subscription (or third-party apps nagging you to sign in). x-tractor skips all of that: give it a post's URL and it saves the video — and images — for you. No account, no login, no API keys, no Premium.
+X lets anyone watch a video, but actually saving it is locked behind an X Premium subscription (or third-party apps nagging you to sign in). X-Tractor skips all of that: give it a post's URL and it saves the video — and images — for you. No account, no login, no API keys, no Premium.
 
 Created by **Zeekz**.
 
@@ -170,7 +175,7 @@ Re-running the same URL downloads it again and overwrites the old file, unless y
 
 - Public posts work out of the box — protected or NSFW/login-gated tweets need `--cookie` with your own X cookies
 - Subject to X's rate limits; 429 errors include a suggested wait time
-- x-tractor talks to X's web endpoints directly. If X changes them, the constants at the top of `xtractor.py` (query ID, feature flags) may need a small update
+- X-Tractor talks to X's web endpoints directly. If X changes them, the constants at the top of `xtractor.py` (query ID, feature flags) may need a small update
 - Retweets are unwrapped; media on quoted posts is included
 - `--audio-only` applies to videos only — photos are skipped in that mode
 
