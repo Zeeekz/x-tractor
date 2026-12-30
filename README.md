@@ -6,6 +6,14 @@ X lets anyone watch a video, but actually saving it is locked behind an X Premiu
 
 Created by **Zeekz**.
 
+## Screenshots
+
+![Interactive menu](screenshots/menu.png)
+
+![Downloading a post](screenshots/download.png)
+
+![Listing available formats](screenshots/formats.png)
+
 ## Features
 
 - **No X Premium, no account** — works on any public post
