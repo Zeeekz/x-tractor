@@ -278,6 +278,21 @@ def video_formats(variants: list) -> list[dict]:
     return formats
 
 
+def pick_format(formats: list[dict], max_height=None) -> dict:
+    if max_height:
+        capped = [f for f in formats if f["height"] and f["height"] <= max_height]
+        if capped:
+            return capped[-1]
+    return formats[-1]
+
+
+def parse_quality(value: str) -> int:
+    match = re.fullmatch(r"(\d{3,4})p?", str(value).strip().lower())
+    if not match:
+        raise argparse.ArgumentTypeError("quality must be a height like 720 or 1080p")
+    return int(match.group(1))
+
+
 def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
     result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
     if not result:
@@ -387,6 +402,10 @@ def download_to(url: str, dest: Path, label: str) -> None:
             if attempt < 3:
                 print(f"  retrying ({attempt}/3) after: {exc}")
                 time.sleep(1)
+        except KeyboardInterrupt:
+            if part.exists():
+                part.unlink()
+            raise
     raise XError(f"download failed: {last_error}")
 
 
@@ -452,7 +471,7 @@ def run_batch(urls: list[str], args) -> int:
             tweet_id = extract_tweet_id(url)
             tweet = parse_tweet_payload(client.fetch_tweet(tweet_id), tweet_id)
             for video in tweet["videos"]:
-                best = video["formats"][-1]
+                best = pick_format(video["formats"], args.quality)
                 base = f"{tweet['screen_name']} - {video['id']}"
                 if tweet["title"]:
                     base += f" [{tweet['title']}]"
@@ -497,12 +516,18 @@ def main(argv=None) -> int:
         "--output",
         type=Path,
         default=DEFAULT_OUTDIR,
-        help=f"output directory (default: {DEFAULT_OUTDIR})",
+        help="output directory (default: downloads/ next to the script)",
     )
     parser.add_argument(
         "--audio-only",
         action="store_true",
         help="extract audio as mp3 only",
+    )
+    parser.add_argument(
+        "--quality",
+        metavar="HEIGHT",
+        type=parse_quality,
+        help="max video height, e.g. 720 or 1080p (default: best available)",
     )
     parser.add_argument(
         "--list-formats",
