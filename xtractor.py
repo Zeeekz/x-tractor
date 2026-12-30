@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download videos from X/Twitter posts."""
+"""Download videos and images from X/Twitter posts."""
 
 import argparse
 import gzip
@@ -15,7 +15,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
+
+__version__ = "1.1.0"
 
 for _ca_bundle in ("/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt"):
     if "SSL_CERT_FILE" not in os.environ and Path(_ca_bundle).exists():
@@ -35,6 +39,8 @@ STATUS_ID_RE = re.compile(r"/status(?:es)?/(\d+)")
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTDIR = SCRIPT_DIR / "downloads"
 TRAILING_JUNK = ".,;:!?)]}>\"'"
+DEFAULT_TEMPLATE = "{username} - {id} [{title}]"
+TEMPLATE_FIELDS = ("username", "id", "title", "date")
 
 BANNER_LINES = [
     "██╗  ██╗  ████████╗██████╗  █████╗  ██████╗████████╗ ██████╗ ██████╗ ",
@@ -95,7 +101,7 @@ def print_banner() -> None:
     print()
     for line, color_code in zip(BANNER_LINES, BANNER_COLOR_GRADIENT):
         print(paint(color_code, line))
-    print(paint(245, "  X / Twitter video downloader"))
+    print(paint(245, "  X / Twitter media downloader"))
     print()
 
 
@@ -161,16 +167,57 @@ def _error_detail(body: bytes) -> str:
     return ""
 
 
+def format_wait(seconds: int) -> str:
+    seconds = max(int(seconds), 0)
+    if seconds >= 3600:
+        hours, rem = divmod(seconds, 3600)
+        minutes = rem // 60
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    if seconds >= 60:
+        minutes, secs = divmod(seconds, 60)
+        return f"{minutes}m {secs}s"
+    return f"{seconds}s"
+
+
+def rate_limit_message(headers, now=None) -> str:
+    message = "rate limited by X — wait a bit and try again"
+    reset = headers.get("x-rate-limit-reset") if headers else None
+    if reset:
+        try:
+            wait = int(float(reset)) - int(now if now is not None else time.time())
+        except (TypeError, ValueError):
+            return message
+        if wait > 0:
+            return f"rate limited by X — try again in {format_wait(wait)}"
+    return message
+
+
 class XClient:
-    def __init__(self):
+    def __init__(self, proxy=None, cookie=None):
         self.cookies = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.cookies)
-        )
+        handlers = [urllib.request.HTTPCookieProcessor(self.cookies)]
+        if proxy:
+            handlers.append(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+        self.opener = urllib.request.build_opener(*handlers)
         self._guest_token = None
+        self.cookie = cookie.strip() if cookie else None
+        self.csrf_token = None
+        if self.cookie:
+            match = re.search(r"(?:^|;\s*)ct0=([^;]+)", self.cookie)
+            if match:
+                self.csrf_token = match.group(1).strip()
+        self.authenticated = bool(self.cookie)
 
     def _open(self, url, data=None, headers=None):
         merged = dict(REQUEST_HEADERS)
+        if self.authenticated:
+            merged["Cookie"] = self.cookie
+            merged["X-Twitter-Auth-Type"] = "OAuth2Session"
+            merged["X-Twitter-Active-User"] = "yes"
+            if self.csrf_token:
+                merged["X-CSRF-Token"] = self.csrf_token
         if headers:
             merged.update(headers)
         request = urllib.request.Request(
@@ -189,7 +236,7 @@ class XClient:
             if exc.code == 404:
                 message = "tweet not found (deleted or removed)"
             elif exc.code == 429:
-                message = "rate limited by X — wait a bit and try again"
+                message = rate_limit_message(exc.headers)
             elif exc.code in (401, 403):
                 message = "X refused the request (auth or rate limit)"
             else:
@@ -237,11 +284,16 @@ class XClient:
         )
         url = f"{TWEET_RESULT_URL}?{query}"
         for attempt in (0, 1):
+            headers = {} if self.authenticated else {"X-Guest-Token": self.guest_token()}
             try:
-                response = self._open(url, headers={"X-Guest-Token": self.guest_token()})
+                response = self._open(url, headers=headers)
                 return self._read_json(response)
             except XError as exc:
-                if attempt == 0 and exc.status in (401, 403):
+                if (
+                    attempt == 0
+                    and not self.authenticated
+                    and exc.status in (401, 403)
+                ):
                     self._guest_token = None
                     continue
                 raise
@@ -293,15 +345,17 @@ def parse_quality(value: str) -> int:
     return int(match.group(1))
 
 
-def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
-    result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
-    if not result:
-        errors = payload.get("errors") or []
-        if errors:
-            detail = ", ".join(str(e.get("message", "")) for e in errors)
-            raise XError(f"X API error: {detail}")
-        raise XError("tweet not found (deleted or removed)")
+def tweet_date(legacy: dict) -> str:
+    raw = legacy.get("created_at")
+    if not raw:
+        return ""
+    try:
+        return datetime.strptime(raw, "%a %b %d %H:%M:%S %z %Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
 
+
+def _unwrap_result(result: dict) -> dict:
     while True:
         typename = result.get("__typename")
         if typename == "TweetTombstone" or "tombstone" in result:
@@ -319,8 +373,10 @@ def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
         if inner:
             result = inner
             continue
-        break
+        return result
 
+
+def _extract_media(result: dict, default_id: str):
     legacy = result.get("legacy") or {}
     if not legacy:
         raise XError("tweet not found (deleted or removed)")
@@ -330,29 +386,183 @@ def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
         )
         or {}
     )
+    author = user.get("screen_name") or default_id
+    name = user.get("name") or ""
+    title = clean_title(legacy.get("full_text") or legacy.get("text") or "")
+    date = tweet_date(legacy)
 
     entities = legacy.get("extended_entities") or legacy.get("entities") or {}
     videos = []
+    images = []
     for media in entities.get("media") or []:
-        if media.get("type") not in ("video", "animated_gif"):
-            continue
-        formats = video_formats((media.get("video_info") or {}).get("variants") or [])
-        if not formats:
-            continue
-        videos.append(
-            {"id": media.get("id_str") or tweet_id, "type": media.get("type"), "formats": formats}
-        )
-    if not videos:
-        raise XError("no video could be found in this tweet")
+        media_type = media.get("type")
+        if media_type in ("video", "animated_gif"):
+            formats = video_formats((media.get("video_info") or {}).get("variants") or [])
+            if not formats:
+                continue
+            videos.append(
+                {
+                    "id": media.get("id_str") or default_id,
+                    "type": media_type,
+                    "formats": formats,
+                    "author": author,
+                    "title": title,
+                    "date": date,
+                }
+            )
+        elif media_type == "photo":
+            url = media.get("media_url_https") or media.get("media_url")
+            if not url:
+                continue
+            best = (0, 0)
+            best_area = -1
+            for size in (media.get("sizes") or {}).values():
+                width = int(size.get("w") or 0)
+                height = int(size.get("h") or 0)
+                if width * height > best_area:
+                    best_area = width * height
+                    best = (width, height)
+            ext = Path(urllib.parse.urlparse(url).path).suffix.lstrip(".").lower()
+            images.append(
+                {
+                    "id": media.get("id_str") or default_id,
+                    "url": url,
+                    "width": best[0],
+                    "height": best[1],
+                    "ext": ext or "jpg",
+                    "author": author,
+                    "title": title,
+                    "date": date,
+                }
+            )
+    return author, name, title, date, videos, images
 
-    raw_text = legacy.get("full_text") or legacy.get("text") or ""
+
+def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
+    result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
+    if not result:
+        errors = payload.get("errors") or []
+        if errors:
+            detail = ", ".join(str(e.get("message", "")) for e in errors)
+            raise XError(f"X API error: {detail}")
+        raise XError("tweet not found (deleted or removed)")
+
+    result = _unwrap_result(result)
+    author, name, title, date, videos, images = _extract_media(result, tweet_id)
+
+    legacy = result.get("legacy") or {}
+    quoted = result.get("quoted_status_result") or legacy.get("quoted_status_result")
+    quoted_result = (quoted or {}).get("result") if isinstance(quoted, dict) else None
+    if quoted_result:
+        try:
+            _, _, _, _, quoted_videos, quoted_images = _extract_media(
+                _unwrap_result(quoted_result), tweet_id
+            )
+        except XError:
+            quoted_videos, quoted_images = [], []
+        videos.extend(quoted_videos)
+        images.extend(quoted_images)
+
+    if not videos and not images:
+        raise XError("no video or image could be found in this tweet")
+
     return {
         "id": tweet_id,
-        "screen_name": user.get("screen_name") or tweet_id,
-        "name": user.get("name") or "",
-        "title": clean_title(raw_text),
+        "screen_name": author,
+        "name": name,
+        "title": title,
+        "date": date,
         "videos": videos,
+        "images": images,
     }
+
+
+def parse_jobs(value: str) -> int:
+    try:
+        jobs = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("jobs must be a positive integer")
+    if jobs < 1:
+        raise argparse.ArgumentTypeError("jobs must be at least 1")
+    return jobs
+
+
+def validate_template(template: str) -> str:
+    try:
+        template.format_map({field: "x" for field in TEMPLATE_FIELDS})
+    except (KeyError, ValueError, IndexError):
+        allowed = ", ".join("{" + field + "}" for field in TEMPLATE_FIELDS)
+        raise argparse.ArgumentTypeError(
+            f"invalid template — allowed placeholders: {allowed}"
+        ) from None
+    return template
+
+
+def render_template(template: str, username: str, media_id: str, title: str, date: str) -> Path:
+    values = {
+        "username": username or "",
+        "id": str(media_id),
+        "title": title or "",
+        "date": date or "",
+    }
+    try:
+        rendered = template.format_map(values)
+    except (KeyError, ValueError, IndexError):
+        rendered = DEFAULT_TEMPLATE.format_map(values)
+    rendered = re.sub(r"\[\s*\]", "", rendered)
+    rendered = re.sub(r"\s+", " ", rendered).strip()
+    parts = []
+    for part in re.split(r"[\\/]+", rendered):
+        part = re.sub(r'[<>:"|?*\x00-\x1f]', " ", part)
+        part = re.sub(r"\s+", " ", part).strip(" .")
+        if part:
+            parts.append(part)
+    if not parts:
+        fallback = f"{values['username']} - {values['id']}".strip(" -")
+        parts = [re.sub(r'[<>:"|?*\x00-\x1f]', " ", fallback or values["id"])]
+    return Path(*parts)
+
+
+def tweet_formats_summary(tweet: dict) -> dict:
+    return {
+        "videos": [
+            {
+                "id": video["id"],
+                "type": video["type"],
+                "author": video.get("author") or tweet.get("screen_name", ""),
+                "title": video.get("title") if "title" in video else tweet.get("title", ""),
+                "formats": [
+                    {
+                        "id": fmt["id"],
+                        "ext": "mp4",
+                        "width": fmt["width"],
+                        "height": fmt["height"],
+                        "bitrate": fmt["bitrate"],
+                    }
+                    for fmt in video["formats"]
+                ],
+            }
+            for video in tweet.get("videos", [])
+        ],
+        "images": [
+            {
+                "id": image["id"],
+                "ext": image["ext"],
+                "width": image["width"],
+                "height": image["height"],
+                "url": image["url"],
+                "author": image.get("author") or tweet.get("screen_name", ""),
+                "title": image.get("title") if "title" in image else tweet.get("title", ""),
+            }
+            for image in tweet.get("images", [])
+        ],
+    }
+
+
+def build_client(args) -> XClient:
+    return XClient(
+        proxy=getattr(args, "proxy", None), cookie=getattr(args, "cookie", None)
+    )
 
 
 def print_progress(state: dict, label: str, downloaded: int, total: int) -> None:
@@ -369,14 +579,27 @@ def print_progress(state: dict, label: str, downloaded: int, total: int) -> None
     print("\r" + line.ljust(96), end="", flush=True)
 
 
-def download_to(url: str, dest: Path, label: str) -> None:
+def download_to(
+    url: str,
+    dest: Path,
+    label: str,
+    proxy=None,
+    show_progress: bool = True,
+    quiet: bool = False,
+) -> None:
     part = dest.with_name(dest.name + ".part")
     headers = {"User-Agent": REQUEST_HEADERS["User-Agent"]}
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        )
+    else:
+        opener = urllib.request.build_opener()
     last_error = None
     for attempt in range(1, 4):
         try:
             request = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(request, timeout=30) as response, open(part, "wb") as out:
+            with opener.open(request, timeout=30) as response, open(part, "wb") as out:
                 total = int(response.headers.get("Content-Length") or 0)
                 downloaded = 0
                 state = {"start": time.time(), "last_print": 0.0}
@@ -387,20 +610,24 @@ def download_to(url: str, dest: Path, label: str) -> None:
                     out.write(chunk)
                     downloaded += len(chunk)
                     now = time.time()
-                    if now - state["last_print"] >= 0.15:
+                    if show_progress and now - state["last_print"] >= 0.15:
                         state["last_print"] = now
                         print_progress(state, label, downloaded, total)
-                print_progress(state, label, downloaded, total)
+                if show_progress:
+                    print_progress(state, label, downloaded, total)
             os.replace(part, dest)
-            print("\r" + " " * 96 + "\r", end="")
+            if show_progress:
+                print("\r" + " " * 96 + "\r", end="")
             return
         except Exception as exc:
             last_error = exc
-            print("\r" + " " * 96 + "\r", end="")
+            if show_progress:
+                print("\r" + " " * 96 + "\r", end="")
             if part.exists():
                 part.unlink()
             if attempt < 3:
-                print(f"  retrying ({attempt}/3) after: {exc}")
+                if not quiet:
+                    print(f"  retrying ({attempt}/3) after: {exc}")
                 time.sleep(1)
         except KeyboardInterrupt:
             if part.exists():
@@ -435,76 +662,220 @@ def convert_to_mp3(src: Path, mp3_path: Path) -> None:
         raise XError(f"ffmpeg failed: {result.stderr.strip()[:200]}")
 
 
-def list_formats(urls: list[str]) -> int:
-    client = XClient()
+def list_formats(urls: list[str], args=None) -> int:
+    client = build_client(args) if args is not None else XClient()
+    json_mode = bool(getattr(args, "json", False)) if args is not None else False
+    results = []
     rc = 0
     for url in urls:
-        print(f"\n{url}")
+        entry = {"url": url, "ok": False, "videos": [], "images": [], "error": None}
+        if not json_mode:
+            print(f"\n{url}")
         try:
-            tweet = parse_tweet_payload(
-                client.fetch_tweet(extract_tweet_id(url)), extract_tweet_id(url)
-            )
+            tweet_id = extract_tweet_id(url)
+            tweet = parse_tweet_payload(client.fetch_tweet(tweet_id), tweet_id)
         except XError as exc:
-            print(f"  failed: {exc}")
             rc = 1
+            entry["error"] = str(exc)
+            results.append(entry)
+            if not json_mode:
+                print(f"  failed: {exc}")
+            continue
+        entry.update(ok=True, **tweet_formats_summary(tweet))
+        results.append(entry)
+        if json_mode:
             continue
         for video in tweet["videos"]:
-            print(f"  video: {tweet['title'][:100] or video['id']}")
+            print(f"  video: {video.get('title') or video['id']}")
+            if video.get("author") and video["author"] != tweet["screen_name"]:
+                print(f"    author: @{video['author']}")
             print(f"    {'id':<14}{'ext':<6}{'res':<12}{'bitrate':<12}note")
-            for f in video["formats"]:
-                res = f"{f['width']}x{f['height']}" if f["width"] else "-"
-                bitrate = f"{f['bitrate'] // 1000} kbps" if f["bitrate"] else "-"
-                print(f"    {f['id']:<14}{'mp4':<6}{res:<12}{bitrate:<12}")
+            for fmt in video["formats"]:
+                res = f"{fmt['width']}x{fmt['height']}" if fmt["width"] else "-"
+                bitrate = f"{fmt['bitrate'] // 1000} kbps" if fmt["bitrate"] else "-"
+                print(f"    {fmt['id']:<14}{'mp4':<6}{res:<12}{bitrate:<12}")
+        for image in tweet["images"]:
+            print(f"  image: {image.get('title') or image['id']}")
+            if image.get("author") and image["author"] != tweet["screen_name"]:
+                print(f"    author: @{image['author']}")
+            res = f"{image['width']}x{image['height']}" if image["width"] else "-"
+            print(f"    {'id':<20}{'ext':<6}{'res':<12}")
+            print(f"    {image['id']:<20}{image['ext']:<6}{res:<12}")
+    if json_mode:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
     return rc
 
 
 def run_batch(urls: list[str], args) -> int:
     outdir = args.output.expanduser().resolve()
     outdir.mkdir(parents=True, exist_ok=True)
-    client = XClient()
+    client = build_client(args)
+    json_mode = bool(getattr(args, "json", False))
+    skip_existing = bool(getattr(args, "skip_existing", False))
+    proxy = getattr(args, "proxy", None)
+    quality = getattr(args, "quality", None)
+    audio_only = bool(getattr(args, "audio_only", False))
+    template = getattr(args, "template", DEFAULT_TEMPLATE)
+    jobs = getattr(args, "jobs", 1)
 
-    downloaded = 0
-    failed = []
+    downloaded_files = []
+    skipped_files = []
+    failed_urls = []
+    errors = []
+    tasks = []
+
+    def fail(url, message):
+        if url not in failed_urls:
+            failed_urls.append(url)
+        errors.append({"url": url, "error": message})
+        if not json_mode:
+            print(f"  failed: {message}")
+
     for i, url in enumerate(urls, 1):
-        print(f"[{i}/{len(urls)}] {url}")
+        if not json_mode:
+            print(f"[{i}/{len(urls)}] {url}")
         try:
             tweet_id = extract_tweet_id(url)
             tweet = parse_tweet_payload(client.fetch_tweet(tweet_id), tweet_id)
-            for video in tweet["videos"]:
-                best = pick_format(video["formats"], args.quality)
-                base = f"{tweet['screen_name']} - {video['id']}"
-                if tweet["title"]:
-                    base += f" [{tweet['title']}]"
-                if args.audio_only:
-                    with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
-                        tmp = Path(tmpdir) / "video.mp4"
-                        download_to(best["url"], tmp, base)
-                        mp3_path = outdir / (base + ".mp3")
-                        convert_to_mp3(tmp, mp3_path)
-                        print(f"  saved: {mp3_path}")
-                else:
-                    dest = outdir / (base + ".mp4")
-                    download_to(best["url"], dest, base)
-                    print(f"  saved: {dest}")
         except XError as exc:
-            print(f"  failed: {exc}")
-            failed.append(url)
+            fail(url, str(exc))
             continue
-        downloaded += 1
+        media_items = [("video", video) for video in tweet["videos"]]
+        if not audio_only:
+            media_items += [("image", image) for image in tweet["images"]]
+        if not media_items:
+            fail(url, "no video could be found in this tweet (--audio-only skips images)")
+            continue
+        for kind, media in media_items:
+            username = media.get("author") or tweet["screen_name"]
+            title = media.get("title") if "title" in media else tweet.get("title", "")
+            date = media.get("date") or tweet.get("date", "")
+            base = render_template(template, username, media["id"], title, date)
+            if kind == "video":
+                ext = "mp3" if audio_only else "mp4"
+            else:
+                ext = media["ext"]
+            dest = outdir / base.parent / f"{base.name}.{ext}"
+            tasks.append(
+                {
+                    "url": url,
+                    "kind": kind,
+                    "media": media,
+                    "dest": dest,
+                    "label": base.name,
+                }
+            )
 
-    print()
-    print(f"Done: {downloaded} downloaded, {len(failed)} failed.")
-    if failed:
-        print("Failed URLs:")
-        for url in failed:
-            print(f"  {url}")
-        return 1
-    return 0
+    parallel = jobs > 1 and len(tasks) > 1
+    show_progress = not json_mode and not parallel
+
+    def process(task):
+        dest = task["dest"]
+        if skip_existing and dest.exists() and dest.stat().st_size > 0:
+            return "skipped"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        media = task["media"]
+        if task["kind"] == "video":
+            best = pick_format(media["formats"], quality)
+            if audio_only:
+                with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
+                    tmp = Path(tmpdir) / "video.mp4"
+                    download_to(
+                        best["url"],
+                        tmp,
+                        task["label"],
+                        proxy=proxy,
+                        show_progress=show_progress,
+                        quiet=json_mode,
+                    )
+                    convert_to_mp3(tmp, dest)
+            else:
+                download_to(
+                    best["url"],
+                    dest,
+                    task["label"],
+                    proxy=proxy,
+                    show_progress=show_progress,
+                    quiet=json_mode,
+                )
+        else:
+            download_to(
+                media["url"],
+                dest,
+                task["label"],
+                proxy=proxy,
+                show_progress=show_progress,
+                quiet=json_mode,
+            )
+        return "downloaded"
+
+    def record(task, status):
+        dest = task["dest"]
+        if status == "downloaded":
+            downloaded_files.append(str(dest))
+            if not json_mode:
+                print(f"  saved: {dest}")
+        elif status == "skipped":
+            skipped_files.append(str(dest))
+            if not json_mode:
+                print(f"  skipped (exists): {dest}")
+
+    def handle_failure(task, exc):
+        fail(task["url"], f"{task['label']}: {exc}")
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = {pool.submit(process, task): task for task in tasks}
+            for future in as_completed(futures):
+                task = futures[future]
+                try:
+                    status = future.result()
+                except Exception as exc:
+                    handle_failure(task, exc)
+                else:
+                    record(task, status)
+    else:
+        for task in tasks:
+            try:
+                status = process(task)
+            except Exception as exc:
+                handle_failure(task, exc)
+            else:
+                record(task, status)
+
+    if json_mode:
+        summary = {
+            "downloaded": len(downloaded_files),
+            "skipped": len(skipped_files),
+            "failed": len(failed_urls),
+            "files": downloaded_files,
+            "skipped_files": skipped_files,
+            "failed_urls": failed_urls,
+            "errors": errors,
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print()
+        parts = [f"{len(downloaded_files)} downloaded"]
+        if skipped_files:
+            parts.append(f"{len(skipped_files)} skipped")
+        parts.append(f"{len(failed_urls)} failed")
+        print(f"Done: {', '.join(parts)}.")
+        if failed_urls:
+            print("Failed URLs:")
+            for url in failed_urls:
+                print(f"  {url}")
+    return 1 if failed_urls else 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Download videos from X/Twitter post URLs.",
+        description="Download videos and images from X/Twitter post URLs.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
         "urls",
@@ -521,7 +892,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--audio-only",
         action="store_true",
-        help="extract audio as mp3 only",
+        help="extract audio as mp3 only (requires ffmpeg in PATH)",
     )
     parser.add_argument(
         "--quality",
@@ -533,6 +904,44 @@ def main(argv=None) -> int:
         "--list-formats",
         action="store_true",
         help="list available formats for each URL and exit",
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=parse_jobs,
+        default=4,
+        metavar="N",
+        help="number of parallel downloads (default: 4)",
+    )
+    parser.add_argument(
+        "--template",
+        type=validate_template,
+        default=DEFAULT_TEMPLATE,
+        metavar="TEMPLATE",
+        help=(
+            "filename template (default: %(default)s); "
+            "placeholders: {username}, {id}, {title}, {date}"
+        ),
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="skip files that already exist instead of overwriting them",
+    )
+    parser.add_argument(
+        "--proxy",
+        metavar="URL",
+        help="HTTP(S) proxy URL, e.g. http://127.0.0.1:8080",
+    )
+    parser.add_argument(
+        "--cookie",
+        metavar="STRING",
+        help="X cookies for login-gated posts, e.g. 'auth_token=...; ct0=...'",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="machine-readable JSON output (with --list-formats or downloads)",
     )
     args = parser.parse_args(argv)
 
@@ -548,7 +957,7 @@ def main(argv=None) -> int:
         return 2
 
     if args.list_formats:
-        return list_formats(urls)
+        return list_formats(urls, args)
 
     return run_batch(urls, args)
 
