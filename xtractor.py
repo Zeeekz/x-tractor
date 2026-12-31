@@ -63,6 +63,27 @@ VIDEO_CODEC_ARGS = {
     "avi": ["-c:v", "mpeg4", "-q:v", "3", "-c:a", "mp3"],
 }
 MAX_RATE_LIMIT_WAIT = 120
+SETTING_DEFAULTS = {
+    "output": DEFAULT_OUTDIR,
+    "quality": None,
+    "format": None,
+    "audio_only": False,
+    "videos_only": False,
+    "images_only": False,
+    "min_size": None,
+    "template": DEFAULT_TEMPLATE,
+    "skip_existing": False,
+    "dry_run": False,
+    "jobs": 4,
+    "proxy": None,
+    "cookie": None,
+    "cookie_file": None,
+    "cookies_from_browser": None,
+    "manifest": None,
+    "json": False,
+    "retries": 3,
+    "limit": 20,
+}
 
 BANNER_LINES = [
     "██╗  ██╗  ████████╗██████╗  █████╗  ██████╗████████╗ ██████╗ ██████╗ ",
@@ -1938,30 +1959,418 @@ def main(argv=None) -> int:
         return 1
 
 
+def _menu_input(label: str):
+    try:
+        return input(paint(213, f"  {label} ")).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def _value_input(label: str):
+    try:
+        return input(paint(213, f"  {label}: ")).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def _current_format_label(args) -> str:
+    fmt = getattr(args, "format", None)
+    if fmt:
+        return fmt
+    if getattr(args, "audio_only", False):
+        return "mp3"
+    return "original"
+
+
+def _current_filter_label(args) -> str:
+    if getattr(args, "videos_only", False):
+        return "videos"
+    if getattr(args, "images_only", False):
+        return "images"
+    return "all"
+
+
+def _cookie_status(args) -> str:
+    if getattr(args, "cookie", None):
+        return "string"
+    path = getattr(args, "cookie_file", None)
+    if path:
+        return f"file: {path}"
+    browser = getattr(args, "cookies_from_browser", None)
+    if browser:
+        return f"browser: {browser}"
+    return "none"
+
+
+def _settings_summary(args) -> str:
+    quality = getattr(args, "quality", None)
+    quality_label = f"{quality}p" if quality else "best"
+    dry_run = "on" if getattr(args, "dry_run", False) else "off"
+    return (
+        f"  active: {_current_format_label(args)} · quality {quality_label}"
+        f" · media {_current_filter_label(args)} · dry-run {dry_run}"
+    )
+
+
+def _interactive_cookies(args) -> bool:
+    while True:
+        print()
+        print(paint(245, f"  cookies: {_cookie_status(args)}"))
+        print(paint(51, "  [1]") + "  Cookie string")
+        print(paint(51, "  [2]") + "  Cookie file (Netscape format)")
+        print(paint(51, "  [3]") + "  Cookies from browser")
+        print(paint(51, "  [4]") + "  Clear cookies")
+        print(paint(51, "  [5]") + "  Back")
+        print()
+        choice = _menu_input("cookies >")
+        if choice is None:
+            return False
+        if choice in ("5", "b", "back", ""):
+            return True
+        if choice == "1":
+            value = _value_input("Cookie string")
+            if value is None:
+                return False
+            if value:
+                args.cookie = value
+                args.cookie_file = None
+                args.cookies_from_browser = None
+                print(paint(245, "  cookie string set."))
+            continue
+        if choice == "2":
+            value = _value_input("Path to cookies.txt")
+            if value is None:
+                return False
+            if value:
+                path = Path(value).expanduser()
+                try:
+                    load_cookie_file(path)
+                except XError as exc:
+                    print(paint(244, f"  {exc}"))
+                    continue
+                args.cookie_file = path
+                args.cookie = None
+                args.cookies_from_browser = None
+                print(paint(245, f"  cookie file set: {path}"))
+            continue
+        if choice == "3":
+            value = _value_input("Browser (firefox, chrome, chromium, brave, edge)")
+            if value is None:
+                return False
+            browser = value.lower()
+            if browser not in ("firefox", "chrome", "chromium", "brave", "edge"):
+                print(paint(244, "  unsupported browser."))
+                continue
+            try:
+                cookies_from_browser(browser)
+            except XError as exc:
+                print(paint(244, f"  {exc}"))
+                continue
+            args.cookies_from_browser = browser
+            args.cookie = None
+            args.cookie_file = None
+            print(paint(245, f"  browser cookies set: {browser}"))
+            continue
+        if choice == "4":
+            args.cookie = None
+            args.cookie_file = None
+            args.cookies_from_browser = None
+            print(paint(245, "  cookies cleared."))
+            continue
+        print(paint(244, "  Invalid choice — press 1-5."))
+
+
+def _interactive_settings(args, defaults) -> bool:
+    while True:
+        output = getattr(args, "output", DEFAULT_OUTDIR)
+        quality = getattr(args, "quality", None)
+        template = getattr(args, "template", DEFAULT_TEMPLATE)
+        manifest = getattr(args, "manifest", None)
+        min_size = getattr(args, "min_size", None)
+        rows = [
+            ("1", "Output folder", str(output)),
+            ("2", "Video quality", f"{quality}p" if quality else "best"),
+            ("3", "Output format", _current_format_label(args)),
+            ("4", "Audio only", "on" if getattr(args, "audio_only", False) else "off"),
+            ("5", "Media filter", _current_filter_label(args)),
+            (
+                "6",
+                "Minimum file size",
+                format_bytes(min_size) if min_size is not None else "none",
+            ),
+            ("7", "Filename template", template),
+            (
+                "8",
+                "Skip existing",
+                "on" if getattr(args, "skip_existing", False) else "off",
+            ),
+            ("9", "Dry run", "on" if getattr(args, "dry_run", False) else "off"),
+            ("10", "Parallel jobs", str(getattr(args, "jobs", 4))),
+            (
+                "11",
+                "Proxy",
+                str(getattr(args, "proxy", None) or "none"),
+            ),
+            ("12", "Cookies", _cookie_status(args)),
+            (
+                "13",
+                "Manifest file",
+                str(manifest) if manifest else "off",
+            ),
+            (
+                "14",
+                "JSON output",
+                "on" if getattr(args, "json", False) else "off",
+            ),
+            ("15", "API retries", str(getattr(args, "retries", 3))),
+            ("16", "User post limit", str(getattr(args, "limit", 20))),
+            ("17", "Reset settings", ""),
+            ("18", "Back", ""),
+        ]
+        print()
+        for number, label, value in rows:
+            line = paint(51, f"  [{number}]".ljust(7)) + f"  {label:<20}"
+            if value:
+                line += "  " + paint(245, value)
+            print(line)
+        print()
+        choice = _menu_input("settings >")
+        if choice is None:
+            return False
+        if choice in ("18", "b", "back", ""):
+            return True
+        if choice == "1":
+            value = _value_input("Output folder")
+            if value is None:
+                return False
+            if value:
+                args.output = Path(value).expanduser()
+            continue
+        if choice == "2":
+            value = _value_input("Max video height (e.g. 720; 'none' for best)")
+            if value is None:
+                return False
+            if not value:
+                continue
+            if value.lower() in ("none", "best"):
+                args.quality = None
+                continue
+            try:
+                args.quality = parse_quality(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+            continue
+        if choice == "3":
+            print(paint(245, "  formats: mp4 mkv webm mov avi · jpg png webp · mp3 · original"))
+            value = _value_input("Output format")
+            if value is None:
+                return False
+            if not value:
+                continue
+            if value.lower() in ("none", "original"):
+                args.format = None
+                continue
+            try:
+                fmt = parse_format(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+                continue
+            args.format = fmt
+            if fmt in VIDEO_FORMATS or fmt in IMAGE_FORMATS:
+                args.audio_only = False
+            if fmt == "mp3":
+                args.images_only = False
+            continue
+        if choice == "4":
+            if getattr(args, "audio_only", False):
+                args.audio_only = False
+                if getattr(args, "format", None) == "mp3":
+                    args.format = None
+            else:
+                args.audio_only = True
+                if getattr(args, "format", None) in VIDEO_FORMATS + IMAGE_FORMATS:
+                    args.format = None
+                args.images_only = False
+            continue
+        if choice == "5":
+            value = _value_input("Media filter (1=all, 2=videos only, 3=images only)")
+            if value is None:
+                return False
+            if not value:
+                continue
+            if value in ("1", "all"):
+                args.videos_only = False
+                args.images_only = False
+            elif value in ("2", "videos"):
+                args.videos_only = True
+                args.images_only = False
+            elif value in ("3", "images"):
+                args.videos_only = False
+                args.images_only = True
+                if getattr(args, "audio_only", False) or getattr(args, "format", None) == "mp3":
+                    args.audio_only = False
+                    if getattr(args, "format", None) == "mp3":
+                        args.format = None
+                    print(paint(245, "  audio-only disabled for image filter."))
+            else:
+                print(paint(244, "  invalid filter."))
+            continue
+        if choice == "6":
+            value = _value_input("Minimum file size (e.g. 500KB, 10MB; 'none' to clear)")
+            if value is None:
+                return False
+            if not value:
+                continue
+            if value.lower() in ("none", "off"):
+                args.min_size = None
+                continue
+            try:
+                args.min_size = parse_size(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+            continue
+        if choice == "7":
+            print(paint(245, "  placeholders: {username} {id} {title} {date} {width} {height} {ext} {type}"))
+            value = _value_input("Filename template (or 'default')")
+            if value is None:
+                return False
+            if not value:
+                continue
+            if value.lower() == "default":
+                args.template = DEFAULT_TEMPLATE
+                continue
+            try:
+                args.template = validate_template(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+            continue
+        if choice == "8":
+            args.skip_existing = not bool(getattr(args, "skip_existing", False))
+            continue
+        if choice == "9":
+            args.dry_run = not bool(getattr(args, "dry_run", False))
+            continue
+        if choice == "10":
+            value = _value_input("Parallel jobs")
+            if value is None:
+                return False
+            if not value:
+                continue
+            try:
+                args.jobs = parse_jobs(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+            continue
+        if choice == "11":
+            value = _value_input("Proxy URL (or 'none' to clear)")
+            if value is None:
+                return False
+            if not value:
+                continue
+            args.proxy = None if value.lower() in ("none", "off") else value
+            continue
+        if choice == "12":
+            if not _interactive_cookies(args):
+                return False
+            continue
+        if choice == "13":
+            value = _value_input("Manifest path (or 'off')")
+            if value is None:
+                return False
+            if not value:
+                continue
+            if value.lower() in ("none", "off"):
+                args.manifest = None
+            else:
+                args.manifest = Path(value).expanduser()
+            continue
+        if choice == "14":
+            args.json = not bool(getattr(args, "json", False))
+            continue
+        if choice == "15":
+            value = _value_input("API retries")
+            if value is None:
+                return False
+            if not value:
+                continue
+            try:
+                args.retries = parse_limit(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+            continue
+        if choice == "16":
+            value = _value_input("Max posts per user")
+            if value is None:
+                return False
+            if not value:
+                continue
+            try:
+                args.limit = parse_limit(value)
+            except argparse.ArgumentTypeError as exc:
+                print(paint(244, f"  {exc}"))
+            continue
+        if choice == "17":
+            for name, value in defaults.items():
+                setattr(args, name, value)
+            print(paint(245, "  settings reset."))
+            continue
+        print(paint(244, "  Invalid choice — press 1-18."))
+
+
 def interactive_loop(args) -> int:
     print_banner()
+    defaults = {
+        name: getattr(args, name, value)
+        for name, value in SETTING_DEFAULTS.items()
+    }
+
+    def run_download(urls=None, users=None, use_thread=False):
+        print()
+        previous_thread = getattr(args, "thread", False)
+        if use_thread:
+            args.thread = True
+        try:
+            run_batch(urls or [], args, users=users)
+        except KeyboardInterrupt:
+            print("\n" + paint(244, "  Download interrupted."))
+        except XError as exc:
+            print(paint(244, f"  failed: {exc}"))
+        finally:
+            if use_thread:
+                args.thread = previous_thread
+        print()
+
     while True:
         print(paint(51, "  [1]") + "  Download a single URL")
         print(paint(51, "  [2]") + "  Download multiple links")
-        print(paint(51, "  [3]") + "  Quit")
+        print(paint(51, "  [3]") + "  Download a user's recent posts")
+        print(paint(51, "  [4]") + "  Download a whole thread")
+        print(paint(51, "  [5]") + "  List available formats")
+        print(paint(51, "  [6]") + "  Download links from a file")
+        print(paint(51, "  [7]") + "  Settings")
+        print(paint(51, "  [8]") + "  Quit")
         print()
-        try:
-            choice = input(paint(213, "  xtractor > ")).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
+        print(paint(245, _settings_summary(args)))
+        choice = _menu_input("xtractor >")
+        if choice is None:
             return 0
 
-        if choice == "3":
+        if choice == "8":
             print(paint(245, "  Extractor offline."))
             return 0
         if choice == "1":
-            try:
-                text = input(paint(213, "  Paste URL: "))
-            except (EOFError, KeyboardInterrupt):
-                print()
+            value = _value_input("Paste URL")
+            if value is None:
                 return 0
-            urls = collect_urls([text])
-        elif choice == "2":
+            urls = collect_urls([value])
+            if not urls:
+                print(paint(244, "  No X/Twitter URLs found in that input."))
+                continue
+            run_download(urls)
+            continue
+        if choice == "2":
             print(paint(245, "  Paste links (one per line, blank line to start):"))
             lines = []
             try:
@@ -1974,20 +2383,71 @@ def interactive_loop(args) -> int:
                 print()
                 return 0
             urls = collect_urls(lines)
-        else:
-            print(paint(244, "  Invalid choice — press 1, 2 or 3."))
+            if not urls:
+                print(paint(244, "  No X/Twitter URLs found in that input."))
+                continue
+            run_download(urls)
             continue
-
-        if not urls:
-            print(paint(244, "  No X/Twitter URLs found in that input."))
+        if choice == "3":
+            value = _value_input("Username (e.g. @alice)")
+            if value is None:
+                return 0
+            username = value.strip().lstrip("@")
+            if not username:
+                print(paint(244, "  Username cannot be empty."))
+                continue
+            run_download(users=[username])
             continue
-
-        print()
-        try:
-            run_batch(urls, args)
-        except KeyboardInterrupt:
-            print("\n" + paint(244, "  Download interrupted."))
-        print()
+        if choice == "4":
+            value = _value_input("Paste thread URL")
+            if value is None:
+                return 0
+            urls = collect_urls([value])
+            if not urls:
+                print(paint(244, "  No X/Twitter URLs found in that input."))
+                continue
+            run_download(urls, use_thread=True)
+            continue
+        if choice == "5":
+            value = _value_input("Paste URL")
+            if value is None:
+                return 0
+            urls = collect_urls([value])
+            if not urls:
+                print(paint(244, "  No X/Twitter URLs found in that input."))
+                continue
+            print()
+            try:
+                list_formats(urls, args)
+            except KeyboardInterrupt:
+                print("\n" + paint(244, "  Interrupted."))
+            except XError as exc:
+                print(paint(244, f"  failed: {exc}"))
+            print()
+            continue
+        if choice == "6":
+            value = _value_input("Path to file of URLs")
+            if value is None:
+                return 0
+            if not value:
+                print(paint(244, "  Path cannot be empty."))
+                continue
+            try:
+                chunks = read_input_files([value])
+            except XError as exc:
+                print(paint(244, f"  {exc}"))
+                continue
+            urls = collect_urls(chunks)
+            if not urls:
+                print(paint(244, "  No X/Twitter URLs found in that file."))
+                continue
+            run_download(urls)
+            continue
+        if choice == "7":
+            if not _interactive_settings(args, defaults):
+                return 0
+            continue
+        print(paint(244, "  Invalid choice — press 1-8."))
 
 
 if __name__ == "__main__":

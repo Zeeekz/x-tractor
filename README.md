@@ -15,7 +15,9 @@ Created by **Zeekz**.
 
 ![Interactive menu](screenshots/menu.png)
 
-![Downloading a post](screenshots/download.png)
+![Session settings](screenshots/settings.png)
+
+![Downloading and converting a post](screenshots/download.png)
 
 ![Listing available formats](screenshots/formats.png)
 
@@ -23,7 +25,7 @@ Created by **Zeekz**.
 
 - **No X Premium, no account** — works on any public post
 - **Zero dependencies** — pure Python standard library; no `pip install`, no virtualenv
-- **Interactive menu** — just launch it and press `1` / `2` / `3` (single URL, bulk links, quit)
+- **Interactive menu** — single URL, bulk links, users, threads, format listing, input files, and a full settings menu
 - **Quality control** — grabs the best available by default, or cap it with `--quality 720`
 - **Multi-video and image posts** — saves every video and photo attached to a post
 - **Quoted posts** — also grabs media from the quoted post, credited to its author
@@ -97,14 +99,22 @@ You get a menu:
 ```
 [1]  Download a single URL
 [2]  Download multiple links
-[3]  Quit
+[3]  Download a user's recent posts
+[4]  Download a whole thread
+[5]  List available formats
+[6]  Download links from a file
+[7]  Settings
+[8]  Quit
 ```
 
-- Press `1` and paste a post URL
-- Press `2` and paste as many links as you like (one per line, blank line to start)
-- Press `3` to quit
+- Press `1`, `2`, or `6` and paste a URL, links (one per line), or a file path
+- Press `3` for a user's recent media posts (usually needs cookies)
+- Press `4` to download media from a whole conversation thread
+- Press `5` to inspect available formats before downloading
+- Press `7` to change output folder, quality, `--format` conversion, audio-only, media filters, minimum size, template, skip-existing, dry-run, parallel jobs, proxy, cookies, manifest, JSON, retries, and user limit
+- Press `8` to quit
 
-After each download it drops back to the menu so you can keep going.
+The active format, quality, media filter, and dry-run state are shown under the menu so you always know what mode you're in. Settings persist for the session; `Settings → Reset settings` restores them. After each download it drops back to the menu so you can keep going.
 
 ### Command line
 

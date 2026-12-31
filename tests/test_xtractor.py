@@ -1154,5 +1154,187 @@ class CliTests(unittest.TestCase):
         self.assertIn(f'version = "{xtractor.__version__}"', text)
 
 
+def interactive_args(tmpdir):
+    values = dict(xtractor.SETTING_DEFAULTS)
+    values["output"] = Path(tmpdir)
+    return SimpleNamespace(**values)
+
+
+class InteractiveMenuTests(unittest.TestCase):
+    def run_menu(self, args, inputs):
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=inputs), redirect_stdout(out):
+            rc = xtractor.interactive_loop(args)
+        return rc, out.getvalue()
+
+    def test_menu_quit_shows_all_options(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = interactive_args(tmpdir)
+            rc, output = self.run_menu(args, ["8"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Extractor offline.", output)
+        for label in (
+            "Download a single URL",
+            "Download multiple links",
+            "Download a user's recent posts",
+            "Download a whole thread",
+            "List available formats",
+            "Download links from a file",
+            "Settings",
+            "Quit",
+        ):
+            self.assertIn(label, output)
+        self.assertIn("active:", output)
+
+    def test_menu_single_url_and_thread_actions(self):
+        url = "https://x.com/alice/status/111"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = interactive_args(tmpdir)
+            with mock.patch.object(xtractor, "run_batch", return_value=0) as run:
+                out = io.StringIO()
+                with mock.patch("builtins.input", side_effect=["1", url, "8"]), redirect_stdout(out):
+                    rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(run.call_args.args[0], [url])
+            self.assertIs(run.call_args.args[1], args)
+
+            seen_thread = []
+            def thread_run(urls, run_args, users=None):
+                seen_thread.append(run_args.thread)
+                return 0
+
+            with mock.patch.object(xtractor, "run_batch", side_effect=thread_run):
+                out = io.StringIO()
+                with mock.patch("builtins.input", side_effect=["4", url, "8"]), redirect_stdout(out):
+                    rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_thread, [True])
+            self.assertFalse(args.thread)
+
+    def test_menu_user_list_formats_and_file_actions(self):
+        url = "https://x.com/alice/status/111"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = interactive_args(tmpdir)
+            path = Path(tmpdir) / "links.txt"
+            path.write_text(url + "\n")
+            with mock.patch.object(xtractor, "run_batch", return_value=0) as run:
+                out = io.StringIO()
+                with mock.patch("builtins.input", side_effect=["3", "@alice", "8"]), redirect_stdout(out):
+                    rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(run.call_args.args[0], [])
+            self.assertEqual(run.call_args.kwargs, {"users": ["alice"]})
+
+            with mock.patch.object(xtractor, "list_formats", return_value=0) as listing:
+                out = io.StringIO()
+                with mock.patch("builtins.input", side_effect=["5", url, "8"]), redirect_stdout(out):
+                    rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(listing.call_args.args[0], [url])
+
+            with mock.patch.object(xtractor, "run_batch", return_value=0) as run:
+                out = io.StringIO()
+                with mock.patch("builtins.input", side_effect=["6", str(path), "8"]), redirect_stdout(out):
+                    rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(run.call_args.args[0], [url])
+
+    def test_menu_settings_updates(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = interactive_args(tmpdir)
+            manifest = Path(tmpdir) / "history.jsonl"
+            inputs = [
+                "7",
+                "3", "mkv",
+                "2", "720p",
+                "5", "2",
+                "6", "500KB",
+                "8",
+                "9",
+                "10", "2",
+                "11", "none",
+                "13", str(manifest),
+                "14",
+                "15", "5",
+                "16", "7",
+                "18",
+                "8",
+            ]
+            out = io.StringIO()
+            with mock.patch("builtins.input", side_effect=inputs), redirect_stdout(out):
+                rc = xtractor.interactive_loop(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(args.format, "mkv")
+        self.assertEqual(args.quality, 720)
+        self.assertTrue(args.videos_only)
+        self.assertFalse(args.images_only)
+        self.assertEqual(args.min_size, 500 * 1024)
+        self.assertTrue(args.skip_existing)
+        self.assertTrue(args.dry_run)
+        self.assertEqual(args.jobs, 2)
+        self.assertIsNone(args.proxy)
+        self.assertEqual(args.manifest, manifest)
+        self.assertTrue(args.json)
+        self.assertEqual(args.retries, 5)
+        self.assertEqual(args.limit, 7)
+
+    def test_menu_cookie_file_and_reset(self):
+        now = int(time.time())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = interactive_args(tmpdir)
+            cookie_file = Path(tmpdir) / "cookies.txt"
+            cookie_file.write_text(
+                f".x.com\tTRUE\t/\tTRUE\t{now + 3600}\tauth_token\tabc\n"
+                ".x.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf\n"
+            )
+            inputs = [
+                "7",
+                "12", "2", str(cookie_file), "5",
+                "18",
+                "8",
+            ]
+            out = io.StringIO()
+            with mock.patch("builtins.input", side_effect=inputs), redirect_stdout(out):
+                rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(args.cookie_file, cookie_file)
+            self.assertIsNone(args.cookie)
+
+            inputs = [
+                "7",
+                "3", "webm",
+                "2", "1080p",
+                "17",
+                "18",
+                "8",
+            ]
+            out = io.StringIO()
+            with mock.patch("builtins.input", side_effect=inputs), redirect_stdout(out):
+                rc = xtractor.interactive_loop(args)
+            self.assertEqual(rc, 0)
+            self.assertIsNone(args.format)
+            self.assertIsNone(args.quality)
+
+    def test_menu_audio_only_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = interactive_args(tmpdir)
+            inputs = [
+                "7",
+                "4",           # audio only on
+                "5", "3",      # images only -> disables audio
+                "4",           # audio on again
+                "3", "png",    # image format disables audio
+                "18",
+                "8",
+            ]
+            out = io.StringIO()
+            with mock.patch("builtins.input", side_effect=inputs), redirect_stdout(out):
+                rc = xtractor.interactive_loop(args)
+        self.assertEqual(rc, 0)
+        self.assertFalse(args.audio_only)
+        self.assertEqual(args.format, "png")
+        self.assertFalse(args.images_only)
+
+
 if __name__ == "__main__":
     unittest.main()
