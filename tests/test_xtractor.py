@@ -162,10 +162,10 @@ class UrlParsingTests(unittest.TestCase):
 class FormatSelectionTests(unittest.TestCase):
     def test_video_formats_sorted_by_area_and_bitrate(self):
         variants = [
-            {"content_type": "video/mp4", "url": "https://v/320x180/a.mp4", "bitrate": 500000},
-            {"content_type": "video/mp4", "url": "https://v/1280x720/b.mp4", "bitrate": 2000000},
-            {"content_type": "application/x-mpegURL", "url": "https://v/playlist.m3u8"},
-            {"content_type": "video/mp4", "url": "https://v/640x360/c.mp4", "bitrate": 900000},
+            {"content_type": "video/mp4", "url": "https://video.twimg.com/320x180/a.mp4", "bitrate": 500000},
+            {"content_type": "video/mp4", "url": "https://video.twimg.com/1280x720/b.mp4", "bitrate": 2000000},
+            {"content_type": "application/x-mpegURL", "url": "https://video.twimg.com/playlist.m3u8"},
+            {"content_type": "video/mp4", "url": "https://video.twimg.com/640x360/c.mp4", "bitrate": 900000},
         ]
         formats = xtractor.video_formats(variants)
         self.assertEqual([f["height"] for f in formats], [180, 360, 720])
@@ -174,8 +174,8 @@ class FormatSelectionTests(unittest.TestCase):
     def test_pick_format_quality_cap_and_fallback(self):
         formats = xtractor.video_formats(
             [
-                {"content_type": "video/mp4", "url": "https://v/1280x720/a.mp4", "bitrate": 1},
-                {"content_type": "video/mp4", "url": "https://v/640x360/b.mp4", "bitrate": 1},
+                {"content_type": "video/mp4", "url": "https://video.twimg.com/1280x720/a.mp4", "bitrate": 1},
+                {"content_type": "video/mp4", "url": "https://video.twimg.com/640x360/b.mp4", "bitrate": 1},
             ]
         )
         self.assertEqual(xtractor.pick_format(formats, 360)["height"], 360)
@@ -656,6 +656,8 @@ class CookieTests(unittest.TestCase):
                     (".x.com", "auth_token", "abc", now + 3600),
                     (".twitter.com", "ct0", "csrf", 0),
                     (".example.com", "other", "no", 0),
+                    ("notx.com", "auth_token", "evil", 0),
+                    ("evil.twitter.com.attacker.com", "ct0", "evil", 0),
                     (".x.com", "stale", "old", now - 10),
                 ],
             )
@@ -742,7 +744,7 @@ class DownloadBehaviourTests(unittest.TestCase):
                 xtractor.urllib.request, "build_opener", return_value=opener
             ):
                 status = xtractor.download_to(
-                    "https://example.com/clip.mp4", dest, "clip", show_progress=False
+                    "https://video.twimg.com/clip.mp4", dest, "clip", show_progress=False
                 )
             self.assertIsNone(status)
             self.assertEqual(dest.read_bytes(), b"abcdef")
@@ -773,7 +775,7 @@ class DownloadBehaviourTests(unittest.TestCase):
                 xtractor.urllib.request, "build_opener", return_value=FakeOpener()
             ):
                 status = xtractor.download_to(
-                    "https://example.com/small.jpg",
+                    "https://pbs.twimg.com/small.jpg",
                     dest,
                     "small",
                     show_progress=False,
@@ -1334,6 +1336,299 @@ class InteractiveMenuTests(unittest.TestCase):
         self.assertFalse(args.audio_only)
         self.assertEqual(args.format, "png")
         self.assertFalse(args.images_only)
+
+
+class HardeningTests(unittest.TestCase):
+    def test_media_url_allowlist(self):
+        for url in (
+            "https://video.twimg.com/v.mp4",
+            "https://pbs.twimg.com/media/a.jpg",
+            "https://x.com/i/api/foo",
+            "https://twitter.com/foo",
+        ):
+            self.assertTrue(xtractor._is_allowed_media_url(url), url)
+        for url in (
+            "http://video.twimg.com/v.mp4",
+            "https://example.com/v.mp4",
+            "https://evil-twimg.com/v.mp4",
+            "file:///etc/passwd",
+            "https://user:pass@video.twimg.com/v.mp4",
+            "not a url",
+            None,
+        ):
+            self.assertFalse(xtractor._is_allowed_media_url(url), url)
+
+    def test_video_formats_skips_disallowed_urls(self):
+        formats = xtractor.video_formats(
+            [
+                {"content_type": "video/mp4", "url": "file:///etc/passwd", "bitrate": 1},
+                {
+                    "content_type": "video/mp4",
+                    "url": "https://evil.example/640x360/a.mp4",
+                    "bitrate": 1,
+                },
+                {
+                    "content_type": "video/mp4",
+                    "url": "https://video.twimg.com/640x360/ok.mp4",
+                    "bitrate": 1,
+                },
+            ]
+        )
+        self.assertEqual(
+            [fmt["url"] for fmt in formats],
+            ["https://video.twimg.com/640x360/ok.mp4"],
+        )
+
+    def test_photo_with_disallowed_url_is_skipped(self):
+        result = tweet_result(
+            media=[
+                photo_media(url="https://evil.example/p.jpg"),
+                photo_media(media_id="889", url="https://pbs.twimg.com/media/B.jpg"),
+            ]
+        )
+        tweet = xtractor.parse_tweet_payload(payload(result), "111")
+        self.assertEqual([image["id"] for image in tweet["images"]], ["889"])
+
+    def test_download_and_hls_reject_disallowed_urls(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(xtractor.urllib.request, "build_opener") as opener:
+                with self.assertRaises(xtractor.XError):
+                    xtractor.download_to(
+                        "file:///etc/passwd",
+                        Path(tmpdir) / "x.mp4",
+                        "x",
+                        show_progress=False,
+                    )
+                opener.assert_not_called()
+            with self.assertRaises(xtractor.XError):
+                xtractor.download_hls(
+                    "https://evil.example/pl.m3u8",
+                    Path(tmpdir) / "x.mp4",
+                    "x",
+                    show_progress=False,
+                )
+
+    def test_redirect_guard_blocks_and_strips_auth(self):
+        handler = xtractor._RedirectGuard(
+            xtractor.X_ALLOWED_DOMAINS, strip_sensitive=True
+        )
+        request = xtractor.urllib.request.Request(
+            "https://api.x.com/1.1/foo", headers={"Cookie": "auth=secret"}
+        )
+        headers = email.message.Message()
+        with self.assertRaises(xtractor.urllib.error.URLError):
+            handler.redirect_request(
+                request, None, 302, "Found", headers, "https://evil.example/steal"
+            )
+        with self.assertRaises(xtractor.urllib.error.URLError):
+            handler.redirect_request(
+                request, None, 302, "Found", headers, "http://api.x.com/insecure"
+            )
+        cross_host = handler.redirect_request(
+            request, None, 302, "Found", headers, "https://x.com/other"
+        )
+        self.assertIsNotNone(cross_host)
+        self.assertIsNone(cross_host.get_header("Cookie"))
+        same_host = handler.redirect_request(
+            request, None, 302, "Found", headers, "https://api.x.com/same"
+        )
+        self.assertEqual(same_host.get_header("Cookie"), "auth=secret")
+
+    def test_read_json_rejects_bad_payloads(self):
+        client = xtractor.XClient()
+        cases = [
+            SimpleNamespace(headers={}, read=lambda: b"not-json"),
+            SimpleNamespace(
+                headers={"Content-Encoding": "gzip"}, read=lambda: b"not-gzip"
+            ),
+            SimpleNamespace(headers={}, read=lambda: b"[1, 2]"),
+        ]
+        for response in cases:
+            with self.assertRaises(xtractor.XError):
+                client._read_json(response)
+
+    def test_cookie_control_characters_rejected(self):
+        with self.assertRaises(xtractor.XError):
+            xtractor.XClient(cookie="auth_token=abc\nX-Evil: 1")
+
+    def test_validate_template_rejects_attribute_and_index_access(self):
+        self.assertEqual(xtractor.validate_template("{id:>10}"), "{id:>10}")
+        for template in (
+            "{username.__class__}",
+            "{id[0]}",
+            "{username:>{id.__class__}}",
+        ):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=template):
+                xtractor.validate_template(template)
+
+    def test_clean_title_strips_terminal_controls(self):
+        title = xtractor.clean_title("hi\x1b[31mred\x1b[0m\u202e")
+        self.assertNotIn("\x1b", title)
+        self.assertNotIn("\u202e", title)
+
+    def test_parse_size_overflow(self):
+        with self.assertRaises(argparse.ArgumentTypeError):
+            xtractor.parse_size("9" * 400 + "GB")
+
+    def test_extract_timeline_results_handles_deep_nesting(self):
+        node = {
+            "tweet_results": {
+                "result": with_rest_id(
+                    tweet_result(media=[video_media(media_id="1001")]), "111"
+                )
+            }
+        }
+        for _ in range(3000):
+            node = {"child": node}
+        results = xtractor.extract_timeline_results(node)
+        self.assertEqual(len(results), 1)
+
+    def test_malformed_payload_fields_are_tolerated(self):
+        result = tweet_result(
+            media=[
+                {
+                    "type": "video",
+                    "id_str": "1",
+                    "video_info": {
+                        "variants": [
+                            {
+                                "content_type": "video/mp4",
+                                "url": "https://video.twimg.com/640x360/a.mp4",
+                                "bitrate": "abc",
+                            }
+                        ]
+                    },
+                },
+                {
+                    "type": "photo",
+                    "id_str": "2",
+                    "media_url_https": "https://pbs.twimg.com/a.jpg",
+                    "sizes": "oops",
+                },
+            ],
+            created_at=123,
+        )
+        tweet = xtractor.parse_tweet_payload(payload(result), "111")
+        self.assertEqual(tweet["date"], "")
+        self.assertEqual(tweet["videos"][0]["formats"][0]["bitrate"], 0)
+        self.assertEqual(
+            (tweet["images"][0]["width"], tweet["images"][0]["height"]), (0, 0)
+        )
+
+        with self.assertRaises(xtractor.XError):
+            xtractor.parse_tweet_payload(payload({"__typename": "Tweet"}), "1")
+        with self.assertRaises(xtractor.XError):
+            xtractor.parse_tweet_payload({"data": []}, "1")
+        with self.assertRaises(xtractor.XError):
+            xtractor.parse_tweet_payload([], "1")
+        bad_entities = tweet_result(media=[video_media()])
+        bad_entities["legacy"]["extended_entities"]["media"] = "oops"
+        bad_entities["legacy"]["entities"]["media"] = "oops"
+        with self.assertRaisesRegex(xtractor.XError, "no video or image"):
+            xtractor.parse_tweet_payload(payload(bad_entities), "1")
+
+    def test_resume_offset_mismatch_restarts_download(self):
+        class Response:
+            def __init__(self, status, headers, chunks):
+                self.status = status
+                self.headers = headers
+                self._chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        responses = [
+            Response(
+                206, {"Content-Length": "0", "Content-Range": "bytes 0-2/5"}, []
+            ),
+            Response(200, {"Content-Length": "3"}, [b"xyz"]),
+        ]
+
+        class Opener:
+            def open(self, request, timeout=30):
+                return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "clip.mp4"
+            part = dest.with_name(dest.name + ".part")
+            part.write_bytes(b"abc")
+            with mock.patch.object(
+                xtractor.urllib.request, "build_opener", return_value=Opener()
+            ), mock.patch.object(xtractor.time, "sleep"):
+                status = xtractor.download_to(
+                    "https://video.twimg.com/clip.mp4",
+                    dest,
+                    "clip",
+                    show_progress=False,
+                    quiet=True,
+                )
+            self.assertIsNone(status)
+            self.assertEqual(dest.read_bytes(), b"xyz")
+
+    def test_hls_uses_protocol_whitelist_and_nostdin(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "clip.mp4"
+            captured = []
+
+            def fake_run(command, env=None):
+                captured.append(command)
+                Path(command[-1]).write_bytes(b"data")
+
+            with mock.patch.object(xtractor, "_ffmpeg_path", return_value="ffmpeg"), \
+                    mock.patch.object(xtractor, "_run_ffmpeg", side_effect=fake_run):
+                status = xtractor.download_hls(
+                    "https://video.twimg.com/pl.m3u8",
+                    dest,
+                    "clip",
+                    show_progress=False,
+                )
+            self.assertIsNone(status)
+            self.assertEqual(dest.read_bytes(), b"data")
+            command = captured[0]
+            self.assertIn("-nostdin", command)
+            whitelist = command[command.index("-protocol_whitelist") + 1]
+            self.assertNotIn("file", whitelist.split(","))
+
+            with mock.patch.object(xtractor, "_ffmpeg_path", return_value="ffmpeg"), \
+                    mock.patch.object(xtractor, "_run_ffmpeg") as run:
+                xtractor.convert_to_mp3(Path(tmpdir) / "src.mp4", Path(tmpdir) / "out.mp3")
+            self.assertIn("-nostdin", run.call_args.args[0])
+
+    def test_colliding_template_destinations_are_disambiguated(self):
+        result = tweet_result(
+            user="alice",
+            text="two photos",
+            media=[
+                photo_media(media_id="888"),
+                photo_media(media_id="889", url="https://pbs.twimg.com/media/B.jpg"),
+            ],
+        )
+        client = FakeClient({"111": payload(result)})
+
+        def fake_download(url, dest, label, proxy=None, show_progress=True, quiet=False):
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(b"data")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, template="{username}"),
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["downloaded"], 2)
+            self.assertTrue((Path(tmpdir) / "alice.jpg").exists())
+            self.assertTrue((Path(tmpdir) / "alice [889].jpg").exists())
 
 
 if __name__ == "__main__":

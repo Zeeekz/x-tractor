@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import string
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +57,9 @@ TEMPLATE_FIELDS = (
 VIDEO_FORMATS = ("mp4", "mkv", "webm", "mov", "avi")
 IMAGE_FORMATS = ("jpg", "png", "webp")
 ALL_FORMATS = VIDEO_FORMATS + IMAGE_FORMATS + ("mp3",)
+IMAGE_EXTENSIONS = ("jpg", "jpeg", "png", "webp", "gif")
+X_ALLOWED_DOMAINS = ("x.com", "twitter.com")
+MEDIA_ALLOWED_DOMAINS = ("x.com", "twitter.com", "twimg.com")
 VIDEO_CODEC_ARGS = {
     "mp4": ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "128k"],
     "mkv": ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "128k"],
@@ -159,6 +164,83 @@ def paint(color_code: int, text: str) -> str:
     return f"\033[38;5;{color_code}m{text}\033[0m"
 
 
+def _is_allowed_host(host, domains) -> bool:
+    if not isinstance(host, str) or not host:
+        return False
+    host = host.lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def _is_allowed_media_url(url) -> bool:
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname
+        username = parts.username
+        password = parts.password
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https" or username is not None or password is not None:
+        return False
+    return _is_allowed_host(hostname, MEDIA_ALLOWED_DOMAINS)
+
+
+def _require_media_url(url) -> str:
+    if not _is_allowed_media_url(url):
+        raise XError("refusing media URL outside X/Twitter hosts or without HTTPS")
+    return url
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _dig_dict(value, *keys):
+    current = value
+    for key in keys:
+        current = _as_dict(current).get(key)
+    return _as_dict(current)
+
+
+class _RedirectGuard(urllib.request.HTTPRedirectHandler):
+    def __init__(self, domains, strip_sensitive: bool = False):
+        super().__init__()
+        self.domains = domains
+        self.strip_sensitive = strip_sensitive
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            parts = urllib.parse.urlsplit(newurl)
+            hostname = parts.hostname
+        except ValueError:
+            raise urllib.error.URLError("refusing malformed redirect") from None
+        if parts.scheme.lower() != "https" or not _is_allowed_host(
+            hostname, self.domains
+        ):
+            raise urllib.error.URLError("refusing redirect outside allowed hosts")
+        new_request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_request is not None and self.strip_sensitive:
+            old_host = urllib.parse.urlsplit(req.full_url).hostname or ""
+            if old_host.lower() != (hostname or "").lower():
+                for name in list(new_request.headers):
+                    if name.lower() in (
+                        "cookie",
+                        "x-csrf-token",
+                        "x-twitter-auth-type",
+                        "x-twitter-active-user",
+                    ):
+                        del new_request.headers[name]
+        return new_request
+
+
 def print_banner() -> None:
     print()
     for line, color_code in zip(BANNER_LINES, BANNER_COLOR_GRADIENT):
@@ -247,7 +329,7 @@ def reset_wait_seconds(headers, now=None) -> int:
         return 0
     try:
         wait = int(float(reset)) - int(now if now is not None else time.time())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return wait if wait > 0 else 0
 
@@ -263,7 +345,7 @@ def rate_limit_delay(headers, attempt=0, now=None) -> int:
     wait = reset_wait_seconds(headers, now)
     if wait > 0:
         return wait
-    return min(2 ** attempt, 30)
+    return min(2 ** min(attempt, 5), 30)
 
 
 def load_cookie_file(path) -> str:
@@ -380,11 +462,14 @@ def _browser_db_paths(browser: str) -> list[Path]:
 def _read_sqlite_rows(db_path: Path, query: str):
     with tempfile.TemporaryDirectory() as tmpdir:
         copy = Path(tmpdir) / db_path.name
-        shutil.copy2(db_path, copy)
-        for suffix in ("-wal", "-shm"):
-            side = Path(str(db_path) + suffix)
-            if side.exists():
-                shutil.copy2(side, Path(str(copy) + suffix))
+        try:
+            shutil.copy2(db_path, copy)
+            for suffix in ("-wal", "-shm"):
+                side = Path(str(db_path) + suffix)
+                if side.exists():
+                    shutil.copy2(side, Path(str(copy) + suffix))
+        except OSError as exc:
+            raise XError(f"could not read browser cookies: {exc}") from None
         try:
             conn = sqlite3.connect(str(copy))
             try:
@@ -422,12 +507,15 @@ def _chromium_cookie_key(browser: str):
             "edge": "microsoft-edge",
         }.get(browser)
         if app and shutil.which("secret-tool"):
-            result = subprocess.run(
-                ["secret-tool", "lookup", "application", app],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout.strip():
+            try:
+                result = subprocess.run(
+                    ["secret-tool", "lookup", "application", app],
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError:
+                result = None
+            if result is not None and result.returncode == 0 and result.stdout.strip():
                 return result.stdout.strip().encode(), 1
         return b"peanuts", 1
     raise XError("could not decrypt browser cookies on this platform; use --cookie-file")
@@ -480,30 +568,34 @@ def cookies_from_browser(browser: str) -> str:
         rows = _read_sqlite_rows(
             paths[0],
             "SELECT host, name, value, expiry FROM moz_cookies "
-            "WHERE host LIKE '%x.com' OR host LIKE '%twitter.com'",
+            "WHERE host LIKE '%x.com%' OR host LIKE '%twitter.com%'",
         )
-        for _host, name, value, expiry in rows:
+        for host, name, value, expiry in rows:
             if not name or value in (None, ""):
+                continue
+            if not _is_allowed_host(str(host or "").lstrip("."), X_ALLOWED_DOMAINS):
                 continue
             try:
                 if expiry and float(expiry) < now:
                     continue
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
             cookies[str(name)] = str(value)
     else:
         rows = _read_sqlite_rows(
             paths[0],
             "SELECT host_key, name, value, encrypted_value, expires_utc FROM cookies "
-            "WHERE host_key LIKE '%x.com' OR host_key LIKE '%twitter.com'",
+            "WHERE host_key LIKE '%x.com%' OR host_key LIKE '%twitter.com%'",
         )
         for host, name, value, encrypted, expires in rows:
             if not name:
                 continue
+            if not _is_allowed_host(str(host or "").lstrip("."), X_ALLOWED_DOMAINS):
+                continue
             try:
                 if expires and float(expires) / 1_000_000 - 11644473600 < now:
                     continue
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
             if value:
                 cookies[str(name)] = str(value)
@@ -524,7 +616,10 @@ def cookies_from_browser(browser: str) -> str:
 class XClient:
     def __init__(self, proxy=None, cookie=None, max_retries=3):
         self.cookies = http.cookiejar.CookieJar()
-        handlers = [urllib.request.HTTPCookieProcessor(self.cookies)]
+        handlers = [
+            urllib.request.HTTPCookieProcessor(self.cookies),
+            _RedirectGuard(X_ALLOWED_DOMAINS, strip_sensitive=True),
+        ]
         if proxy:
             handlers.append(
                 urllib.request.ProxyHandler({"http": proxy, "https": proxy})
@@ -532,6 +627,8 @@ class XClient:
         self.opener = urllib.request.build_opener(*handlers)
         self._guest_token = None
         self.cookie = cookie.strip() if cookie else None
+        if self.cookie and re.search(r"[\x00-\x1f\x7f]", self.cookie):
+            raise XError("cookie contains invalid control characters")
         self.csrf_token = None
         if self.cookie:
             match = re.search(r"(?:^|;\s*)ct0=([^;]+)", self.cookie)
@@ -561,7 +658,7 @@ class XClient:
                 if exc.headers.get("Content-Encoding", "").lower() == "gzip":
                     try:
                         body = gzip.decompress(body)
-                    except OSError:
+                    except (OSError, EOFError, zlib.error):
                         pass
                 if exc.code == 429 and attempt < self.max_retries:
                     delay = rate_limit_delay(exc.headers, attempt)
@@ -586,9 +683,15 @@ class XClient:
 
     def _read_json(self, response):
         raw = response.read()
-        if response.headers.get("Content-Encoding", "").lower() == "gzip":
-            raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8"))
+        try:
+            if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            payload = json.loads(raw.decode("utf-8"))
+        except (OSError, EOFError, zlib.error, ValueError, RecursionError):
+            raise XError("invalid response from X") from None
+        if not isinstance(payload, dict):
+            raise XError("unexpected response from X")
+        return payload
 
     def guest_token(self) -> str:
         if not self._guest_token:
@@ -598,9 +701,9 @@ class XClient:
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
             token = self._read_json(response).get("guest_token")
-            if not token:
+            if not isinstance(token, str) or not token.strip():
                 raise XError("could not retrieve a guest token from X")
-            self._guest_token = token
+            self._guest_token = token.strip()
         return self._guest_token
 
     def _graphql_get(self, base_url: str, variables: dict, field_toggles=None) -> dict:
@@ -674,8 +777,10 @@ class XClient:
 
 
 def clean_title(text: str) -> str:
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
     text = re.sub(r"\s+https?://\S+", "", text)
-    text = re.sub(r"[\r\n\t]+", " ", text)
+    text = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+", " ", text)
     text = re.sub(r"[\\/:*?\"<>|]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:80]
@@ -683,15 +788,22 @@ def clean_title(text: str) -> str:
 
 def video_formats(variants: list) -> list[dict]:
     formats = []
+    if not isinstance(variants, list):
+        return formats
     for variant in variants:
-        if variant.get("content_type") != "video/mp4" or not variant.get("url"):
+        if not isinstance(variant, dict):
             continue
-        match = re.search(r"/(\d{2,4})x(\d{2,4})/", variant["url"])
+        url = variant.get("url")
+        if not _is_allowed_media_url(url):
+            continue
+        if variant.get("content_type") != "video/mp4":
+            continue
+        match = re.search(r"/(\d{2,4})x(\d{2,4})/", url)
         width, height = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
-        bitrate = int(variant.get("bitrate") or 0)
+        bitrate = max(_as_int(variant.get("bitrate")), 0)
         formats.append(
             {
-                "url": variant["url"],
+                "url": url,
                 "width": width,
                 "height": height,
                 "bitrate": bitrate,
@@ -702,10 +814,14 @@ def video_formats(variants: list) -> list[dict]:
     formats.sort(key=lambda f: (f["area"], f["bitrate"]))
     if not formats:
         for variant in variants:
+            if not isinstance(variant, dict):
+                continue
             url = variant.get("url")
-            content_type = (variant.get("content_type") or "").lower()
-            path = urllib.parse.urlparse(url or "").path.lower()
-            if url and ("mpegurl" in content_type or path.endswith(".m3u8")):
+            if not _is_allowed_media_url(url):
+                continue
+            content_type = str(variant.get("content_type") or "").lower()
+            path = urllib.parse.urlparse(url).path.lower()
+            if "mpegurl" in content_type or path.endswith(".m3u8"):
                 formats.append(
                     {
                         "url": url,
@@ -738,15 +854,17 @@ def parse_quality(value: str) -> int:
 
 def tweet_date(legacy: dict) -> str:
     raw = legacy.get("created_at")
-    if not raw:
+    if not isinstance(raw, str) or not raw:
         return ""
     try:
         return datetime.strptime(raw, "%a %b %d %H:%M:%S %z %Y").strftime("%Y-%m-%d")
-    except ValueError:
+    except (ValueError, TypeError):
         return ""
 
 
 def _unwrap_result(result: dict) -> dict:
+    if not isinstance(result, dict):
+        raise XError("tweet not found (deleted or removed)")
     while True:
         typename = result.get("__typename")
         if typename == "TweetTombstone" or "tombstone" in result:
@@ -757,43 +875,62 @@ def _unwrap_result(result: dict) -> dict:
                 raise XError(f"tweet requires login: {reason}")
             raise XError(f"tweet is unavailable: {reason}")
         if typename == "TweetWithVisibilityResults":
-            result = result.get("tweet") or {}
+            inner = result.get("tweet")
+            if not isinstance(inner, dict) or not inner:
+                raise XError("tweet is unavailable (deleted or protected)")
+            result = inner
             continue
-        legacy = result.get("legacy") or {}
-        inner = (legacy.get("retweeted_status_result") or {}).get("result")
+        legacy = _as_dict(result.get("legacy"))
+        inner = _as_dict(legacy.get("retweeted_status_result")).get("result")
         if inner:
+            if not isinstance(inner, dict):
+                raise XError("tweet is unavailable (deleted or protected)")
             result = inner
             continue
         return result
 
 
 def _extract_media(result: dict, default_id: str):
-    legacy = result.get("legacy") or {}
+    if not isinstance(result, dict):
+        raise XError("tweet not found (deleted or removed)")
+    legacy = _as_dict(result.get("legacy"))
     if not legacy:
         raise XError("tweet not found (deleted or removed)")
-    user = (
-        (((result.get("core") or {}).get("user_results") or {}).get("result") or {}).get(
-            "legacy"
-        )
-        or {}
-    )
-    author = user.get("screen_name") or default_id
-    name = user.get("name") or ""
+    user = _dig_dict(result, "core", "user_results", "result", "legacy")
+    raw_author = user.get("screen_name")
+    if isinstance(raw_author, str) and re.fullmatch(r"[A-Za-z0-9_]+", raw_author):
+        author = raw_author
+    else:
+        author = default_id
+    raw_name = user.get("name")
+    name = raw_name if isinstance(raw_name, str) else ""
     title = clean_title(legacy.get("full_text") or legacy.get("text") or "")
     date = tweet_date(legacy)
 
-    entities = legacy.get("extended_entities") or legacy.get("entities") or {}
+    entities = _as_dict(legacy.get("extended_entities")) or _as_dict(
+        legacy.get("entities")
+    )
+    raw_media = entities.get("media")
+    if not isinstance(raw_media, list):
+        raw_media = []
     videos = []
     images = []
-    for media in entities.get("media") or []:
+    for media in raw_media:
+        if not isinstance(media, dict):
+            continue
         media_type = media.get("type")
+        media_id = media.get("id_str")
+        media_id = str(media_id) if media_id not in (None, "") else default_id
         if media_type in ("video", "animated_gif"):
-            formats = video_formats((media.get("video_info") or {}).get("variants") or [])
+            variants = _as_dict(media.get("video_info")).get("variants")
+            if not isinstance(variants, list):
+                variants = []
+            formats = video_formats(variants)
             if not formats:
                 continue
             videos.append(
                 {
-                    "id": media.get("id_str") or default_id,
+                    "id": media_id,
                     "type": media_type,
                     "formats": formats,
                     "author": author,
@@ -803,24 +940,30 @@ def _extract_media(result: dict, default_id: str):
             )
         elif media_type == "photo":
             url = media.get("media_url_https") or media.get("media_url")
-            if not url:
+            if not _is_allowed_media_url(url):
                 continue
             best = (0, 0)
             best_area = -1
-            for size in (media.get("sizes") or {}).values():
-                width = int(size.get("w") or 0)
-                height = int(size.get("h") or 0)
+            sizes = _as_dict(media.get("sizes"))
+            for size in sizes.values():
+                if not isinstance(size, dict):
+                    continue
+                width = max(_as_int(size.get("w")), 0)
+                height = max(_as_int(size.get("h")), 0)
                 if width * height > best_area:
                     best_area = width * height
                     best = (width, height)
-            ext = Path(urllib.parse.urlparse(url).path).suffix.lstrip(".").lower()
+            suffix = Path(urllib.parse.urlparse(url).path).suffix.lstrip(".").lower()
+            ext = suffix if suffix in IMAGE_EXTENSIONS else "jpg"
+            if ext == "jpeg":
+                ext = "jpg"
             images.append(
                 {
-                    "id": media.get("id_str") or default_id,
+                    "id": media_id,
                     "url": url,
                     "width": best[0],
                     "height": best[1],
-                    "ext": ext or "jpg",
+                    "ext": ext,
                     "author": author,
                     "title": title,
                     "date": date,
@@ -849,8 +992,9 @@ def _result_key(result: dict):
 def extract_timeline_results(payload: dict) -> list[dict]:
     results = []
     seen = set()
-
-    def walk(node):
+    stack = [payload]
+    while stack:
+        node = stack.pop()
         if isinstance(node, dict):
             tweet_results = node.get("tweet_results")
             if isinstance(tweet_results, dict) and isinstance(
@@ -862,16 +1006,15 @@ def extract_timeline_results(payload: dict) -> list[dict]:
                     if key is not None:
                         seen.add(key)
                     results.append(result)
-                return
-            for key, value in node.items():
-                if key in ("quoted_status_result", "retweeted_status_result"):
-                    continue
-                walk(value)
+                continue
+            children = [
+                value
+                for key, value in node.items()
+                if key not in ("quoted_status_result", "retweeted_status_result")
+            ]
+            stack.extend(reversed(children))
         elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(payload)
+            stack.extend(reversed(node))
     return results
 
 
@@ -879,10 +1022,10 @@ def parse_tweet_result(result: dict, tweet_id: str) -> dict:
     result = _unwrap_result(result)
     author, name, title, date, videos, images = _extract_media(result, tweet_id)
 
-    legacy = result.get("legacy") or {}
+    legacy = _as_dict(result.get("legacy"))
     quoted = result.get("quoted_status_result") or legacy.get("quoted_status_result")
-    quoted_result = (quoted or {}).get("result") if isinstance(quoted, dict) else None
-    if quoted_result:
+    quoted_result = quoted.get("result") if isinstance(quoted, dict) else None
+    if isinstance(quoted_result, dict) and quoted_result:
         try:
             _, _, _, _, quoted_videos, quoted_images = _extract_media(
                 _unwrap_result(quoted_result), tweet_id
@@ -907,12 +1050,18 @@ def parse_tweet_result(result: dict, tweet_id: str) -> dict:
 
 
 def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
-    result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
-    if not result:
-        errors = payload.get("errors") or []
-        if errors:
-            detail = ", ".join(str(e.get("message", "")) for e in errors)
-            raise XError(f"X API error: {detail}")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    tweet_result = data.get("tweetResult") if isinstance(data, dict) else None
+    result = tweet_result.get("result") if isinstance(tweet_result, dict) else None
+    if not isinstance(result, dict) or not result:
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        details = (
+            [str(e.get("message", "")) for e in errors if isinstance(e, dict)]
+            if isinstance(errors, list)
+            else []
+        )
+        if details:
+            raise XError(f"X API error: {', '.join(details)}")
         raise XError("tweet not found (deleted or removed)")
     return parse_tweet_result(result, tweet_id)
 
@@ -955,7 +1104,10 @@ def parse_size(value: str) -> int:
     number = float(match.group(1))
     unit = match.group(2) or "b"
     multiplier = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3}[unit]
-    return int(number * multiplier)
+    try:
+        return int(number * multiplier)
+    except OverflowError:
+        raise argparse.ArgumentTypeError("size is too large") from None
 
 
 def parse_format(value: str) -> str:
@@ -977,13 +1129,28 @@ def resolve_formats(args):
 
 
 def validate_template(template: str) -> str:
-    try:
-        template.format_map({field: "x" for field in TEMPLATE_FIELDS})
-    except (KeyError, ValueError, IndexError):
+    def reject():
         allowed = ", ".join("{" + field + "}" for field in TEMPLATE_FIELDS)
         raise argparse.ArgumentTypeError(
             f"invalid template — allowed placeholders: {allowed}"
         ) from None
+
+    try:
+        for _literal, field_name, format_spec, _conversion in string.Formatter().parse(
+            template
+        ):
+            if field_name is None:
+                continue
+            if field_name not in TEMPLATE_FIELDS:
+                reject()
+            if "{" in format_spec or "}" in format_spec:
+                reject()
+    except (KeyError, ValueError, IndexError, AttributeError, TypeError):
+        reject()
+    try:
+        template.format_map({field: "x" for field in TEMPLATE_FIELDS})
+    except (KeyError, ValueError, IndexError, AttributeError, TypeError):
+        reject()
     return template
 
 
@@ -1010,7 +1177,7 @@ def render_template(
     }
     try:
         rendered = template.format_map(values)
-    except (KeyError, ValueError, IndexError):
+    except (KeyError, ValueError, IndexError, AttributeError, TypeError):
         rendered = DEFAULT_TEMPLATE.format_map(values)
     rendered = re.sub(r"\[\s*\]", "", rendered)
     rendered = re.sub(r"\s+", " ", rendered).strip()
@@ -1102,14 +1269,15 @@ def download_to(
     quiet: bool = False,
     min_size=None,
 ):
+    _require_media_url(url)
     part = dest.with_name(dest.name + ".part")
     base_headers = {"User-Agent": REQUEST_HEADERS["User-Agent"]}
+    handlers = [_RedirectGuard(MEDIA_ALLOWED_DOMAINS)]
     if proxy:
-        opener = urllib.request.build_opener(
+        handlers.append(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
         )
-    else:
-        opener = urllib.request.build_opener()
+    opener = urllib.request.build_opener(*handlers)
     last_error = None
     for attempt in range(1, 4):
         try:
@@ -1120,11 +1288,36 @@ def download_to(
             request = urllib.request.Request(url, headers=headers)
             with opener.open(request, timeout=30) as response:
                 status = getattr(response, "status", None) or response.getcode()
-                content_length = int(response.headers.get("Content-Length") or 0)
+                try:
+                    content_length = max(
+                        int(response.headers.get("Content-Length") or 0), 0
+                    )
+                except (TypeError, ValueError):
+                    content_length = 0
                 if existing > 0 and status == 206:
-                    content_range = response.headers.get("Content-Range") or ""
-                    match = re.search(r"/(\d+)\s*$", content_range)
-                    total = int(match.group(1)) if match else existing + content_length
+                    content_range = (
+                        response.headers.get("Content-Range") or ""
+                    ).strip()
+                    match = re.fullmatch(
+                        r"bytes\s+(\d+)-(\d+)/(\d+|\*)", content_range
+                    )
+                    if match:
+                        if int(match.group(1)) != existing:
+                            part.unlink(missing_ok=True)
+                            raise OSError(
+                                "server resumed download at the wrong offset"
+                            )
+                        if match.group(3) != "*":
+                            total = int(match.group(3))
+                        else:
+                            total = existing + content_length
+                    else:
+                        total = existing + content_length
+                    if total and existing > total:
+                        part.unlink(missing_ok=True)
+                        raise OSError(
+                            "resume offset is past the end of the remote file"
+                        )
                     mode = "ab"
                     downloaded = existing
                 else:
@@ -1199,6 +1392,7 @@ def convert_to_mp3(src: Path, mp3_path: Path) -> None:
     _run_ffmpeg(
         [
             _ffmpeg_path(),
+            "-nostdin",
             "-y",
             "-loglevel",
             "error",
@@ -1216,7 +1410,7 @@ def convert_to_mp3(src: Path, mp3_path: Path) -> None:
 
 def convert_video(src: Path, dest: Path, target: str) -> None:
     ffmpeg = _ffmpeg_path()
-    base = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src)]
+    base = [ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-i", str(src)]
     attempts = [["-c", "copy"]]
     codec_args = VIDEO_CODEC_ARGS.get(target)
     if codec_args and codec_args != attempts[0]:
@@ -1237,6 +1431,7 @@ def convert_video(src: Path, dest: Path, target: str) -> None:
 def convert_image(src: Path, dest: Path) -> None:
     command = [
         _ffmpeg_path(),
+        "-nostdin",
         "-y",
         "-loglevel",
         "error",
@@ -1268,6 +1463,7 @@ def download_hls(
     quiet: bool = False,
     min_size=None,
 ):
+    _require_media_url(url)
     ffmpeg = _ffmpeg_path()
     if show_progress and not quiet:
         print(f"  {label}: downloading HLS stream...")
@@ -1275,24 +1471,34 @@ def download_hls(
     if proxy:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env[key] = proxy
-    _run_ffmpeg(
-        [
-            ffmpeg,
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            url,
-            "-c",
-            "copy",
-            str(dest),
-        ],
-        env=env,
-    )
-    if min_size is not None and dest.exists() and dest.stat().st_size < min_size:
-        dest.unlink()
-        return "filtered"
-    return None
+    tmp = dest.with_name(dest.stem + ".hls" + dest.suffix)
+    if tmp.exists():
+        tmp.unlink()
+    try:
+        _run_ffmpeg(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-y",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "http,https,tls,tcp,crypto",
+                "-i",
+                url,
+                "-c",
+                "copy",
+                str(tmp),
+            ],
+            env=env,
+        )
+        if min_size is not None and tmp.exists() and tmp.stat().st_size < min_size:
+            return "filtered"
+        os.replace(tmp, dest)
+        return None
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def list_formats(urls: list[str], args=None) -> int:
@@ -1361,6 +1567,24 @@ def write_manifest(path, entries) -> None:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def _safe_filename_part(value) -> str:
+    text = re.sub(r'[<>:"|?*\x00-\x1f\\/]', " ", str(value))
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    return text
+
+
+def _unique_destination(outdir, base, target_ext, media_id, claimed):
+    dest = outdir / base.parent / f"{base.name}.{target_ext}"
+    safe_id = _safe_filename_part(media_id) or "media"
+    counter = 2
+    while dest in claimed:
+        suffix = f" [{safe_id}]" if counter == 2 else f" [{safe_id}-{counter}]"
+        dest = outdir / base.parent / f"{base.name}{suffix}.{target_ext}"
+        counter += 1
+    claimed.add(dest)
+    return dest
+
+
 def run_batch(urls: list[str], args, users=None) -> int:
     outdir = args.output.expanduser().resolve()
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1391,6 +1615,7 @@ def run_batch(urls: list[str], args, users=None) -> int:
     manifest_entries = []
     duplicates = 0
     seen_media = set()
+    claimed_dests = set()
 
     def manifest_record(url, status, **extra):
         if not manifest_path or dry_run:
@@ -1455,6 +1680,11 @@ def run_batch(urls: list[str], args, users=None) -> int:
                 date = media.get("date") or tweet.get("date", "")
                 if kind == "video":
                     best = pick_format(media["formats"], quality)
+                    try:
+                        _require_media_url(best["url"])
+                    except XError as exc:
+                        fail(label, str(exc))
+                        continue
                     target_ext = "mp3" if audio_only else (video_format or "mp4")
                     width = best["width"]
                     height = best["height"]
@@ -1463,6 +1693,11 @@ def run_batch(urls: list[str], args, users=None) -> int:
                     source_ext = "mp4"
                     needs_conversion = audio_only or target_ext != "mp4"
                 else:
+                    try:
+                        _require_media_url(media["url"])
+                    except XError as exc:
+                        fail(label, str(exc))
+                        continue
                     best = None
                     target_ext = image_format or media["ext"]
                     width = media["width"]
@@ -1482,14 +1717,16 @@ def run_batch(urls: list[str], args, users=None) -> int:
                     ext=target_ext,
                     media_type=media_type,
                 )
-                dest = outdir / base.parent / f"{base.name}.{target_ext}"
+                dest = _unique_destination(
+                    outdir, base, target_ext, media["id"], claimed_dests
+                )
                 tasks.append(
                     {
                         "url": label,
                         "kind": kind,
                         "media": media,
                         "dest": dest,
-                        "label": base.name,
+                        "label": dest.stem,
                         "format": best,
                         "target_ext": target_ext,
                         "source_ext": source_ext,
