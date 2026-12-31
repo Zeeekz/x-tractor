@@ -8,6 +8,7 @@ version = "2.0.0"
 description = "Download videos and images from X/Twitter posts without Premium."
 readme = "README.md"
 requires-python = ">=3.9"
+license = { text = "MIT" }
 authors = [{ name = "Zeekz" }]
 keywords = ["x", "twitter", "downloader", "video", "images"]
 classifiers = [

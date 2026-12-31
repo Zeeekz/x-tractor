@@ -268,6 +268,10 @@ CI runs the same tests on Python 3.9 and 3.12 via GitHub Actions.
 
 Built for personal use — saving clips you're allowed to save. Respect creators' copyright and X's Terms of Service; please don't redistribute other people's videos without permission.
 
+## License
+
+[MIT](LICENSE) © 2026 Zeekz
+
 ---
 
 Made by **Zeekz** · [github.com/Zeeekz](https://github.com/Zeeekz)
