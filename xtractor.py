@@ -3,11 +3,13 @@
 
 import argparse
 import gzip
+import hashlib
 import http.cookiejar
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 for _ca_bundle in ("/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt"):
     if "SSL_CERT_FILE" not in os.environ and Path(_ca_bundle).exists():
@@ -40,7 +42,27 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTDIR = SCRIPT_DIR / "downloads"
 TRAILING_JUNK = ".,;:!?)]}>\"'"
 DEFAULT_TEMPLATE = "{username} - {id} [{title}]"
-TEMPLATE_FIELDS = ("username", "id", "title", "date")
+TEMPLATE_FIELDS = (
+    "username",
+    "id",
+    "title",
+    "date",
+    "width",
+    "height",
+    "ext",
+    "type",
+)
+VIDEO_FORMATS = ("mp4", "mkv", "webm", "mov", "avi")
+IMAGE_FORMATS = ("jpg", "png", "webp")
+ALL_FORMATS = VIDEO_FORMATS + IMAGE_FORMATS + ("mp3",)
+VIDEO_CODEC_ARGS = {
+    "mp4": ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "128k"],
+    "mkv": ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "128k"],
+    "webm": ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus"],
+    "mov": ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "128k"],
+    "avi": ["-c:v", "mpeg4", "-q:v", "3", "-c:a", "mp3"],
+}
+MAX_RATE_LIMIT_WAIT = 120
 
 BANNER_LINES = [
     "██╗  ██╗  ████████╗██████╗  █████╗  ██████╗████████╗ ██████╗ ██████╗ ",
@@ -55,6 +77,25 @@ BANNER_COLOR_GRADIENT = [51, 45, 39, 63, 99, 163]
 BEARER_TOKEN = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 GUEST_ACTIVATE_URL = "https://api.x.com/1.1/guest/activate.json"
 TWEET_RESULT_URL = "https://x.com/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId"
+TWEET_DETAIL_URL = "https://x.com/i/api/graphql/4JZY_uKkLE8UD637ceBc-A/TweetDetail"
+USER_TWEETS_URL = "https://x.com/i/api/graphql/WzA5qRx3GmOf6-fkgy4Hxw/UserTweets"
+RELAY_PROVIDED_VARS = (
+    "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentssupplementaryframeenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider",
+    "__relay_internal__pv__replydownvoteenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider",
+    "__relay_internal__pv__brandpartnerlabelenabledrelayprovider",
+    "__relay_internal__pv__brandpartnerreviewenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider",
+    "__relay_internal__pv__brandpartnertaggingenabledrelayprovider",
+    "__relay_internal__pv__composerv2enabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider",
+    "__relay_internal__pv__timelineuserbioautotranslationrelayprovider",
+)
 REQUEST_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -179,21 +220,288 @@ def format_wait(seconds: int) -> str:
     return f"{seconds}s"
 
 
-def rate_limit_message(headers, now=None) -> str:
-    message = "rate limited by X — wait a bit and try again"
+def reset_wait_seconds(headers, now=None) -> int:
     reset = headers.get("x-rate-limit-reset") if headers else None
-    if reset:
+    if not reset:
+        return 0
+    try:
+        wait = int(float(reset)) - int(now if now is not None else time.time())
+    except (TypeError, ValueError):
+        return 0
+    return wait if wait > 0 else 0
+
+
+def rate_limit_message(headers, now=None) -> str:
+    wait = reset_wait_seconds(headers, now)
+    if wait > 0:
+        return f"rate limited by X — try again in {format_wait(wait)}"
+    return "rate limited by X — wait a bit and try again"
+
+
+def rate_limit_delay(headers, attempt=0, now=None) -> int:
+    wait = reset_wait_seconds(headers, now)
+    if wait > 0:
+        return wait
+    return min(2 ** attempt, 30)
+
+
+def load_cookie_file(path) -> str:
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise XError(f"could not read cookie file: {exc}") from None
+    cookies = {}
+    now = time.time()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _flag, _path, _secure, expiry, name, value = parts[:7]
+        if len(parts) > 7:
+            value = "\t".join(parts[6:])
+        host = domain.lstrip(".").lower()
+        if not (
+            host == "x.com"
+            or host.endswith(".x.com")
+            or host == "twitter.com"
+            or host.endswith(".twitter.com")
+        ):
+            continue
         try:
-            wait = int(float(reset)) - int(now if now is not None else time.time())
-        except (TypeError, ValueError):
-            return message
-        if wait > 0:
-            return f"rate limited by X — try again in {format_wait(wait)}"
-    return message
+            expires = float(expiry or 0)
+        except ValueError:
+            expires = 0
+        if expires and expires < now:
+            continue
+        if name:
+            cookies[name] = value
+    if not cookies:
+        raise XError("no X/Twitter cookies found in cookie file")
+    return "; ".join(f"{name}={value}" for name, value in cookies.items())
+
+
+def _browser_db_paths(browser: str) -> list[Path]:
+    home = Path.home()
+    if browser == "firefox":
+        if sys.platform == "darwin":
+            roots = [home / "Library/Application Support/Firefox/Profiles"]
+        elif sys.platform.startswith("win"):
+            appdata = Path(os.environ.get("APPDATA") or home / "AppData/Roaming")
+            roots = [appdata / "Mozilla/Firefox/Profiles"]
+        else:
+            roots = [
+                home / ".mozilla/firefox",
+                home / "snap/firefox/common/.mozilla/firefox",
+            ]
+        paths = []
+        for root in roots:
+            if root.exists():
+                paths.extend(root.glob("*/cookies.sqlite"))
+    else:
+        names = {
+            "chrome": {
+                "darwin": ["Google/Chrome"],
+                "win": ["Google/Chrome/User Data"],
+                "linux": ["google-chrome"],
+            },
+            "chromium": {
+                "darwin": ["Chromium"],
+                "win": ["Chromium/User Data"],
+                "linux": ["chromium"],
+            },
+            "brave": {
+                "darwin": ["BraveSoftware/Brave-Browser"],
+                "win": ["BraveSoftware/Brave-Browser/User Data"],
+                "linux": ["BraveSoftware/Brave-Browser"],
+            },
+            "edge": {
+                "darwin": ["Microsoft Edge"],
+                "win": ["Microsoft/Edge/User Data"],
+                "linux": ["microsoft-edge"],
+            },
+        }
+        if sys.platform == "darwin":
+            bases = [
+                home / "Library/Application Support" / name
+                for name in names[browser]["darwin"]
+            ]
+        elif sys.platform.startswith("win"):
+            local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+            bases = [local / name for name in names[browser]["win"]]
+        else:
+            bases = [home / ".config" / name for name in names[browser]["linux"]]
+        paths = []
+        for base in bases:
+            if not base.exists():
+                continue
+            paths.extend(p for p in base.glob("*/Network/Cookies") if p.is_file())
+            paths.extend(p for p in base.glob("*/Cookies") if p.is_file())
+            direct = base / "Cookies"
+            if direct.is_file():
+                paths.append(direct)
+    unique = {}
+    for path in paths:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        unique[str(path)] = (mtime, path)
+    return [path for _, path in sorted(unique.values(), key=lambda item: item[0], reverse=True)]
+
+
+def _read_sqlite_rows(db_path: Path, query: str):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        copy = Path(tmpdir) / db_path.name
+        shutil.copy2(db_path, copy)
+        for suffix in ("-wal", "-shm"):
+            side = Path(str(db_path) + suffix)
+            if side.exists():
+                shutil.copy2(side, Path(str(copy) + suffix))
+        try:
+            conn = sqlite3.connect(str(copy))
+            try:
+                return conn.execute(query).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise XError(f"could not read browser cookies: {exc}") from None
+
+
+def _chromium_cookie_key(browser: str):
+    if sys.platform == "darwin":
+        services = {
+            "chrome": "Chrome Safe Storage",
+            "chromium": "Chromium Safe Storage",
+            "brave": "Brave Safe Storage",
+            "edge": "Microsoft Edge Safe Storage",
+        }
+        try:
+            result = subprocess.run(
+                ["security", "find-generic-password", "-w", "-s", services[browser]],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            raise XError(f"could not access keychain: {exc}") from None
+        if result.returncode != 0 or not result.stdout.strip():
+            raise XError("could not read browser cookie key; use --cookie-file")
+        return result.stdout.strip().encode(), 1003
+    if sys.platform.startswith("linux"):
+        app = {
+            "chrome": "chrome",
+            "chromium": "chromium",
+            "brave": "brave",
+            "edge": "microsoft-edge",
+        }.get(browser)
+        if app and shutil.which("secret-tool"):
+            result = subprocess.run(
+                ["secret-tool", "lookup", "application", app],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip().encode(), 1
+        return b"peanuts", 1
+    raise XError("could not decrypt browser cookies on this platform; use --cookie-file")
+
+
+def _decrypt_chromium_cookie(data: bytes, host: str, browser: str) -> str:
+    if not data:
+        return ""
+    if not data.startswith((b"v10", b"v11")):
+        raise XError("unsupported encrypted browser cookie format; use --cookie-file")
+    password, iterations = _chromium_cookie_key(browser)
+    key = hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", iterations, 16)
+    try:
+        result = subprocess.run(
+            [
+                "openssl",
+                "enc",
+                "-d",
+                "-aes-128-cbc",
+                "-K",
+                key.hex(),
+                "-iv",
+                (b" " * 16).hex(),
+                "-nosalt",
+            ],
+            input=data[3:],
+            capture_output=True,
+        )
+    except OSError as exc:
+        raise XError(f"openssl is required to decrypt browser cookies: {exc}") from None
+    if result.returncode != 0:
+        raise XError("could not decrypt browser cookies; use --cookie-file")
+    plain = result.stdout
+    host_hash = hashlib.sha256(host.encode("utf-8")).digest()
+    if len(plain) > 32 and plain[:32] == host_hash:
+        plain = plain[32:]
+    return plain.decode("utf-8", "replace")
+
+
+def cookies_from_browser(browser: str) -> str:
+    browser = browser.strip().lower()
+    if browser not in ("firefox", "chrome", "chromium", "brave", "edge"):
+        raise XError(f"unsupported browser: {browser}")
+    paths = _browser_db_paths(browser)
+    if not paths:
+        raise XError(f"could not find {browser} cookie database")
+    now = time.time()
+    cookies = {}
+    if browser == "firefox":
+        rows = _read_sqlite_rows(
+            paths[0],
+            "SELECT host, name, value, expiry FROM moz_cookies "
+            "WHERE host LIKE '%x.com' OR host LIKE '%twitter.com'",
+        )
+        for _host, name, value, expiry in rows:
+            if not name or value in (None, ""):
+                continue
+            try:
+                if expiry and float(expiry) < now:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            cookies[str(name)] = str(value)
+    else:
+        rows = _read_sqlite_rows(
+            paths[0],
+            "SELECT host_key, name, value, encrypted_value, expires_utc FROM cookies "
+            "WHERE host_key LIKE '%x.com' OR host_key LIKE '%twitter.com'",
+        )
+        for host, name, value, encrypted, expires in rows:
+            if not name:
+                continue
+            try:
+                if expires and float(expires) / 1_000_000 - 11644473600 < now:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            if value:
+                cookies[str(name)] = str(value)
+            elif encrypted:
+                if isinstance(encrypted, str):
+                    encrypted = encrypted.encode()
+                try:
+                    cookies[str(name)] = _decrypt_chromium_cookie(
+                        bytes(encrypted), str(host), browser
+                    )
+                except XError:
+                    continue
+    if not cookies:
+        raise XError(f"no X/Twitter cookies found in {browser}")
+    return "; ".join(f"{name}={value}" for name, value in cookies.items())
 
 
 class XClient:
-    def __init__(self, proxy=None, cookie=None):
+    def __init__(self, proxy=None, cookie=None, max_retries=3):
         self.cookies = http.cookiejar.CookieJar()
         handlers = [urllib.request.HTTPCookieProcessor(self.cookies)]
         if proxy:
@@ -209,6 +517,7 @@ class XClient:
             if match:
                 self.csrf_token = match.group(1).strip()
         self.authenticated = bool(self.cookie)
+        self.max_retries = max(int(max_retries), 0)
 
     def _open(self, url, data=None, headers=None):
         merged = dict(REQUEST_HEADERS)
@@ -220,32 +529,39 @@ class XClient:
                 merged["X-CSRF-Token"] = self.csrf_token
         if headers:
             merged.update(headers)
-        request = urllib.request.Request(
-            url, data=data, headers=merged, method="POST" if data is not None else "GET"
-        )
-        try:
-            return self.opener.open(request, timeout=30)
-        except urllib.error.HTTPError as exc:
-            body = exc.read()
-            if exc.headers.get("Content-Encoding", "").lower() == "gzip":
-                try:
-                    body = gzip.decompress(body)
-                except OSError:
-                    pass
-            detail = _error_detail(body)
-            if exc.code == 404:
-                message = "tweet not found (deleted or removed)"
-            elif exc.code == 429:
-                message = rate_limit_message(exc.headers)
-            elif exc.code in (401, 403):
-                message = "X refused the request (auth or rate limit)"
-            else:
-                message = f"X API returned HTTP {exc.code}"
-            if detail:
-                message += f": {detail}"
-            raise XError(message, status=exc.code) from None
-        except urllib.error.URLError as exc:
-            raise XError(f"network error: {exc.reason}") from None
+        for attempt in range(self.max_retries + 1):
+            request = urllib.request.Request(
+                url, data=data, headers=merged, method="POST" if data is not None else "GET"
+            )
+            try:
+                return self.opener.open(request, timeout=30)
+            except urllib.error.HTTPError as exc:
+                body = exc.read()
+                if exc.headers.get("Content-Encoding", "").lower() == "gzip":
+                    try:
+                        body = gzip.decompress(body)
+                    except OSError:
+                        pass
+                if exc.code == 429 and attempt < self.max_retries:
+                    delay = rate_limit_delay(exc.headers, attempt)
+                    if delay <= MAX_RATE_LIMIT_WAIT:
+                        time.sleep(delay)
+                        continue
+                detail = _error_detail(body)
+                if exc.code == 404:
+                    message = "tweet not found (deleted or removed)"
+                elif exc.code == 429:
+                    message = rate_limit_message(exc.headers)
+                elif exc.code in (401, 403):
+                    message = "X refused the request (auth or rate limit)"
+                else:
+                    message = f"X API returned HTTP {exc.code}"
+                if detail:
+                    message += f": {detail}"
+                raise XError(message, status=exc.code) from None
+            except urllib.error.URLError as exc:
+                raise XError(f"network error: {exc.reason}") from None
+        raise XError("X refused the request (auth or rate limit)")
 
     def _read_json(self, response):
         raw = response.read()
@@ -266,23 +582,18 @@ class XClient:
             self._guest_token = token
         return self._guest_token
 
-    def fetch_tweet(self, tweet_id: str) -> dict:
-        variables = {
-            "tweetId": tweet_id,
-            "withCommunity": False,
-            "includePromotedContent": False,
-            "withVoice": False,
-        }
+    def _graphql_get(self, base_url: str, variables: dict, field_toggles=None) -> dict:
         query = urllib.parse.urlencode(
             {
                 "variables": json.dumps(variables, separators=(",", ":")),
                 "features": json.dumps(GRAPHQL_FEATURES, separators=(",", ":")),
                 "fieldToggles": json.dumps(
-                    {"withArticleRichContentState": False}, separators=(",", ":")
+                    field_toggles or {"withArticleRichContentState": False},
+                    separators=(",", ":"),
                 ),
             }
         )
-        url = f"{TWEET_RESULT_URL}?{query}"
+        url = f"{base_url}?{query}"
         for attempt in (0, 1):
             headers = {} if self.authenticated else {"X-Guest-Token": self.guest_token()}
             try:
@@ -298,6 +609,47 @@ class XClient:
                     continue
                 raise
         raise XError("X refused the request (auth or rate limit)")
+
+    def fetch_tweet(self, tweet_id: str) -> dict:
+        variables = {
+            "tweetId": tweet_id,
+            "withCommunity": False,
+            "includePromotedContent": False,
+            "withVoice": False,
+        }
+        return self._graphql_get(TWEET_RESULT_URL, variables)
+
+    def fetch_thread(self, tweet_id: str) -> list[dict]:
+        variables = {
+            "focalTweetId": tweet_id,
+            "cursor": None,
+            "rankingMode": "Relevance",
+            "withFocalTweet": True,
+        }
+        for key in RELAY_PROVIDED_VARS:
+            variables[key] = False
+        payload = self._graphql_get(TWEET_DETAIL_URL, variables)
+        results = extract_timeline_results(payload)
+        if not results:
+            raise XError("no posts could be found in this thread")
+        return results
+
+    def fetch_user_tweets(self, username: str, limit: int = 20) -> list[dict]:
+        variables = {
+            "screenName": username.lstrip("@"),
+            "count": max(int(limit), 1),
+            "cursor": None,
+            "sortByMostLiked": False,
+        }
+        for key in RELAY_PROVIDED_VARS:
+            variables[key] = False
+        payload = self._graphql_get(USER_TWEETS_URL, variables)
+        results = extract_timeline_results(payload)
+        if not results:
+            raise XError(
+                f"no posts returned for @{username} (try --cookie or --cookies-from-browser)"
+            )
+        return results[:limit]
 
 
 def clean_title(text: str) -> str:
@@ -327,6 +679,24 @@ def video_formats(variants: list) -> list[dict]:
             }
         )
     formats.sort(key=lambda f: (f["area"], f["bitrate"]))
+    if not formats:
+        for variant in variants:
+            url = variant.get("url")
+            content_type = (variant.get("content_type") or "").lower()
+            path = urllib.parse.urlparse(url or "").path.lower()
+            if url and ("mpegurl" in content_type or path.endswith(".m3u8")):
+                formats.append(
+                    {
+                        "url": url,
+                        "width": 0,
+                        "height": 0,
+                        "bitrate": 0,
+                        "area": 0,
+                        "id": "hls",
+                        "hls": True,
+                    }
+                )
+                break
     return formats
 
 
@@ -438,15 +808,53 @@ def _extract_media(result: dict, default_id: str):
     return author, name, title, date, videos, images
 
 
-def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
-    result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
-    if not result:
-        errors = payload.get("errors") or []
-        if errors:
-            detail = ", ".join(str(e.get("message", "")) for e in errors)
-            raise XError(f"X API error: {detail}")
-        raise XError("tweet not found (deleted or removed)")
+def _result_key(result: dict):
+    if not isinstance(result, dict):
+        return None
+    rest_id = result.get("rest_id")
+    if rest_id:
+        return str(rest_id)
+    inner = result.get("tweet")
+    if isinstance(inner, dict):
+        key = _result_key(inner)
+        if key:
+            return key
+    legacy = result.get("legacy") or {}
+    if legacy.get("id_str"):
+        return str(legacy["id_str"])
+    return None
 
+
+def extract_timeline_results(payload: dict) -> list[dict]:
+    results = []
+    seen = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            tweet_results = node.get("tweet_results")
+            if isinstance(tweet_results, dict) and isinstance(
+                tweet_results.get("result"), dict
+            ):
+                result = tweet_results["result"]
+                key = _result_key(result)
+                if key is None or key not in seen:
+                    if key is not None:
+                        seen.add(key)
+                    results.append(result)
+                return
+            for key, value in node.items():
+                if key in ("quoted_status_result", "retweeted_status_result"):
+                    continue
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(payload)
+    return results
+
+
+def parse_tweet_result(result: dict, tweet_id: str) -> dict:
     result = _unwrap_result(result)
     author, name, title, date, videos, images = _extract_media(result, tweet_id)
 
@@ -477,6 +885,28 @@ def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
     }
 
 
+def parse_tweet_payload(payload: dict, tweet_id: str) -> dict:
+    result = ((payload.get("data") or {}).get("tweetResult") or {}).get("result")
+    if not result:
+        errors = payload.get("errors") or []
+        if errors:
+            detail = ", ".join(str(e.get("message", "")) for e in errors)
+            raise XError(f"X API error: {detail}")
+        raise XError("tweet not found (deleted or removed)")
+    return parse_tweet_result(result, tweet_id)
+
+
+def parse_timeline_tweets(results: list[dict], default_id: str) -> list[dict]:
+    tweets = []
+    for result in results:
+        tweet_id = _result_key(result) or default_id
+        try:
+            tweets.append(parse_tweet_result(result, tweet_id))
+        except XError:
+            continue
+    return tweets
+
+
 def parse_jobs(value: str) -> int:
     try:
         jobs = int(value)
@@ -485,6 +915,44 @@ def parse_jobs(value: str) -> int:
     if jobs < 1:
         raise argparse.ArgumentTypeError("jobs must be at least 1")
     return jobs
+
+
+def parse_limit(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
+
+
+def parse_size(value: str) -> int:
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb)?\s*", str(value).lower())
+    if not match:
+        raise argparse.ArgumentTypeError("size must be like 500KB or 10MB")
+    number = float(match.group(1))
+    unit = match.group(2) or "b"
+    multiplier = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3}[unit]
+    return int(number * multiplier)
+
+
+def parse_format(value: str) -> str:
+    fmt = str(value).strip().lower().lstrip(".")
+    if fmt == "jpeg":
+        fmt = "jpg"
+    if fmt not in ALL_FORMATS:
+        allowed = ", ".join(ALL_FORMATS)
+        raise argparse.ArgumentTypeError(f"format must be one of: {allowed}")
+    return fmt
+
+
+def resolve_formats(args):
+    fmt = getattr(args, "format", None)
+    audio_only = bool(getattr(args, "audio_only", False)) or fmt == "mp3"
+    video_format = fmt if fmt in VIDEO_FORMATS else None
+    image_format = fmt if fmt in IMAGE_FORMATS else None
+    return audio_only, video_format, image_format
 
 
 def validate_template(template: str) -> str:
@@ -498,12 +966,26 @@ def validate_template(template: str) -> str:
     return template
 
 
-def render_template(template: str, username: str, media_id: str, title: str, date: str) -> Path:
+def render_template(
+    template: str,
+    username: str,
+    media_id: str,
+    title: str,
+    date: str,
+    width=0,
+    height=0,
+    ext: str = "",
+    media_type: str = "",
+) -> Path:
     values = {
         "username": username or "",
         "id": str(media_id),
         "title": title or "",
         "date": date or "",
+        "width": str(width) if width else "",
+        "height": str(height) if height else "",
+        "ext": ext or "",
+        "type": media_type or "",
     }
     try:
         rendered = template.format_map(values)
@@ -560,8 +1042,19 @@ def tweet_formats_summary(tweet: dict) -> dict:
 
 
 def build_client(args) -> XClient:
+    cookie = getattr(args, "cookie", None)
+    if not cookie:
+        cookie_file = getattr(args, "cookie_file", None)
+        if cookie_file:
+            cookie = load_cookie_file(cookie_file)
+    if not cookie:
+        browser = getattr(args, "cookies_from_browser", None)
+        if browser:
+            cookie = cookies_from_browser(browser)
     return XClient(
-        proxy=getattr(args, "proxy", None), cookie=getattr(args, "cookie", None)
+        proxy=getattr(args, "proxy", None),
+        cookie=cookie,
+        max_retries=getattr(args, "retries", 3),
     )
 
 
@@ -586,9 +1079,10 @@ def download_to(
     proxy=None,
     show_progress: bool = True,
     quiet: bool = False,
-) -> None:
+    min_size=None,
+):
     part = dest.with_name(dest.name + ".part")
-    headers = {"User-Agent": REQUEST_HEADERS["User-Agent"]}
+    base_headers = {"User-Agent": REQUEST_HEADERS["User-Agent"]}
     if proxy:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
@@ -598,51 +1092,92 @@ def download_to(
     last_error = None
     for attempt in range(1, 4):
         try:
+            existing = part.stat().st_size if part.exists() else 0
+            headers = dict(base_headers)
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
             request = urllib.request.Request(url, headers=headers)
-            with opener.open(request, timeout=30) as response, open(part, "wb") as out:
-                total = int(response.headers.get("Content-Length") or 0)
-                downloaded = 0
+            with opener.open(request, timeout=30) as response:
+                status = getattr(response, "status", None) or response.getcode()
+                content_length = int(response.headers.get("Content-Length") or 0)
+                if existing > 0 and status == 206:
+                    content_range = response.headers.get("Content-Range") or ""
+                    match = re.search(r"/(\d+)\s*$", content_range)
+                    total = int(match.group(1)) if match else existing + content_length
+                    mode = "ab"
+                    downloaded = existing
+                else:
+                    total = content_length
+                    mode = "wb"
+                    downloaded = 0
+                if min_size is not None and total and total < min_size:
+                    if part.exists():
+                        part.unlink()
+                    return "filtered"
                 state = {"start": time.time(), "last_print": 0.0}
-                while True:
-                    chunk = response.read(64 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    downloaded += len(chunk)
-                    now = time.time()
-                    if show_progress and now - state["last_print"] >= 0.15:
-                        state["last_print"] = now
+                with open(part, mode) as out:
+                    while True:
+                        chunk = response.read(64 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.time()
+                        if show_progress and now - state["last_print"] >= 0.15:
+                            state["last_print"] = now
+                            print_progress(state, label, downloaded, total)
+                    if show_progress:
                         print_progress(state, label, downloaded, total)
+            if total and downloaded < total:
+                raise OSError(f"incomplete download ({downloaded}/{total} bytes)")
+            if min_size is not None and part.stat().st_size < min_size:
+                part.unlink()
                 if show_progress:
-                    print_progress(state, label, downloaded, total)
+                    print("\r" + " " * 96 + "\r", end="")
+                return "filtered"
             os.replace(part, dest)
             if show_progress:
                 print("\r" + " " * 96 + "\r", end="")
-            return
+            return None
+        except KeyboardInterrupt:
+            if show_progress:
+                print("\r" + " " * 96 + "\r", end="")
+            raise
         except Exception as exc:
             last_error = exc
             if show_progress:
                 print("\r" + " " * 96 + "\r", end="")
-            if part.exists():
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 416 and part.exists():
                 part.unlink()
             if attempt < 3:
                 if not quiet:
                     print(f"  retrying ({attempt}/3) after: {exc}")
                 time.sleep(1)
-        except KeyboardInterrupt:
-            if part.exists():
-                part.unlink()
-            raise
     raise XError(f"download failed: {last_error}")
 
 
-def convert_to_mp3(src: Path, mp3_path: Path) -> None:
+def _ffmpeg_path() -> str:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        raise XError("ffmpeg not found in PATH (needed only for --audio-only)")
+        raise XError("ffmpeg not found in PATH (needed for conversion, --audio-only or HLS)")
+    return ffmpeg
+
+
+def _run_ffmpeg(command: list[str], env=None) -> None:
     result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if result.returncode != 0:
+        raise XError(f"ffmpeg failed: {result.stderr.strip()[:200]}")
+
+
+def convert_to_mp3(src: Path, mp3_path: Path) -> None:
+    _run_ffmpeg(
         [
-            ffmpeg,
+            _ffmpeg_path(),
             "-y",
             "-loglevel",
             "error",
@@ -654,12 +1189,89 @@ def convert_to_mp3(src: Path, mp3_path: Path) -> None:
             "-b:a",
             "192k",
             str(mp3_path),
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
-    if result.returncode != 0:
-        raise XError(f"ffmpeg failed: {result.stderr.strip()[:200]}")
+
+
+def convert_video(src: Path, dest: Path, target: str) -> None:
+    ffmpeg = _ffmpeg_path()
+    base = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src)]
+    attempts = [["-c", "copy"]]
+    codec_args = VIDEO_CODEC_ARGS.get(target)
+    if codec_args and codec_args != attempts[0]:
+        attempts.append(codec_args)
+    last_error = ""
+    for codec in attempts:
+        result = subprocess.run(
+            base + codec + [str(dest)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return
+        last_error = result.stderr.strip()[:200]
+    raise XError(f"ffmpeg conversion failed: {last_error}")
+
+
+def convert_image(src: Path, dest: Path) -> None:
+    command = [
+        _ffmpeg_path(),
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+    ]
+    if dest.suffix.lower() in (".jpg", ".jpeg"):
+        command += ["-q:v", "2"]
+    command.append(str(dest))
+    _run_ffmpeg(command)
+
+
+def convert_media(src: Path, dest: Path, target: str) -> None:
+    target = target.lower()
+    if target == "mp3":
+        convert_to_mp3(src, dest)
+    elif target in VIDEO_FORMATS:
+        convert_video(src, dest, target)
+    else:
+        convert_image(src, dest)
+
+
+def download_hls(
+    url: str,
+    dest: Path,
+    label: str,
+    proxy=None,
+    show_progress: bool = True,
+    quiet: bool = False,
+    min_size=None,
+):
+    ffmpeg = _ffmpeg_path()
+    if show_progress and not quiet:
+        print(f"  {label}: downloading HLS stream...")
+    env = dict(os.environ)
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[key] = proxy
+    _run_ffmpeg(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            url,
+            "-c",
+            "copy",
+            str(dest),
+        ],
+        env=env,
+    )
+    if min_size is not None and dest.exists() and dest.stat().st_size < min_size:
+        dest.unlink()
+        return "filtered"
+    return None
 
 
 def list_formats(urls: list[str], args=None) -> int:
@@ -706,7 +1318,29 @@ def list_formats(urls: list[str], args=None) -> int:
     return rc
 
 
-def run_batch(urls: list[str], args) -> int:
+def read_input_files(paths) -> list[str]:
+    chunks = []
+    for path in paths:
+        try:
+            chunks.append(
+                Path(path).expanduser().read_text(encoding="utf-8", errors="replace")
+            )
+        except OSError as exc:
+            raise XError(f"could not read input file {path}: {exc}") from None
+    return chunks
+
+
+def write_manifest(path, entries) -> None:
+    if not entries:
+        return
+    manifest_path = Path(path).expanduser()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(manifest_path, "a", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def run_batch(urls: list[str], args, users=None) -> int:
     outdir = args.output.expanduser().resolve()
     outdir.mkdir(parents=True, exist_ok=True)
     client = build_client(args)
@@ -714,60 +1348,205 @@ def run_batch(urls: list[str], args) -> int:
     skip_existing = bool(getattr(args, "skip_existing", False))
     proxy = getattr(args, "proxy", None)
     quality = getattr(args, "quality", None)
-    audio_only = bool(getattr(args, "audio_only", False))
     template = getattr(args, "template", DEFAULT_TEMPLATE)
     jobs = getattr(args, "jobs", 1)
+    dry_run = bool(getattr(args, "dry_run", False))
+    thread = bool(getattr(args, "thread", False))
+    videos_only = bool(getattr(args, "videos_only", False))
+    images_only = bool(getattr(args, "images_only", False))
+    min_size = getattr(args, "min_size", None)
+    manifest_path = getattr(args, "manifest", None)
+    limit = getattr(args, "limit", 20)
+    audio_only, video_format, image_format = resolve_formats(args)
+    users = users or []
 
     downloaded_files = []
     skipped_files = []
+    filtered_files = []
+    planned_files = []
     failed_urls = []
     errors = []
     tasks = []
+    manifest_entries = []
+    duplicates = 0
+    seen_media = set()
+
+    def manifest_record(url, status, **extra):
+        if not manifest_path or dry_run:
+            return
+        entry = {
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "url": url,
+            "status": status,
+        }
+        entry.update(extra)
+        manifest_entries.append(entry)
 
     def fail(url, message):
         if url not in failed_urls:
             failed_urls.append(url)
         errors.append({"url": url, "error": message})
+        manifest_record(url, "failed", error=message)
         if not json_mode:
             print(f"  failed: {message}")
 
-    for i, url in enumerate(urls, 1):
+    sources = [("url", url) for url in urls] + [("user", user) for user in users]
+    for index, (source_kind, source) in enumerate(sources, 1):
+        label = source if source_kind == "url" else f"@{source}"
         if not json_mode:
-            print(f"[{i}/{len(urls)}] {url}")
+            print(f"[{index}/{len(sources)}] {label}")
         try:
-            tweet_id = extract_tweet_id(url)
-            tweet = parse_tweet_payload(client.fetch_tweet(tweet_id), tweet_id)
-        except XError as exc:
-            fail(url, str(exc))
-            continue
-        media_items = [("video", video) for video in tweet["videos"]]
-        if not audio_only:
-            media_items += [("image", image) for image in tweet["images"]]
-        if not media_items:
-            fail(url, "no video could be found in this tweet (--audio-only skips images)")
-            continue
-        for kind, media in media_items:
-            username = media.get("author") or tweet["screen_name"]
-            title = media.get("title") if "title" in media else tweet.get("title", "")
-            date = media.get("date") or tweet.get("date", "")
-            base = render_template(template, username, media["id"], title, date)
-            if kind == "video":
-                ext = "mp3" if audio_only else "mp4"
+            if source_kind == "user":
+                results = client.fetch_user_tweets(source, limit)
+                tweets = parse_timeline_tweets(results, source)
             else:
-                ext = media["ext"]
-            dest = outdir / base.parent / f"{base.name}.{ext}"
-            tasks.append(
-                {
-                    "url": url,
-                    "kind": kind,
-                    "media": media,
-                    "dest": dest,
-                    "label": base.name,
-                }
-            )
+                tweet_id = extract_tweet_id(source)
+                if thread:
+                    results = client.fetch_thread(tweet_id)
+                    tweets = parse_timeline_tweets(results, tweet_id)
+                else:
+                    tweets = [parse_tweet_payload(client.fetch_tweet(tweet_id), tweet_id)]
+        except XError as exc:
+            fail(label, str(exc))
+            continue
+
+        source_had_media = False
+        source_task_count = 0
+        for tweet in tweets:
+            media_items = []
+            if not images_only:
+                media_items += [("video", video) for video in tweet["videos"]]
+            if not videos_only and not audio_only:
+                media_items += [("image", image) for image in tweet["images"]]
+            if not media_items:
+                if tweet["videos"] or tweet["images"]:
+                    source_had_media = True
+                continue
+            source_had_media = True
+            for kind, media in media_items:
+                key = (kind, media["id"])
+                if key in seen_media:
+                    duplicates += 1
+                    continue
+                seen_media.add(key)
+                username = media.get("author") or tweet["screen_name"]
+                title = media.get("title") if "title" in media else tweet.get("title", "")
+                date = media.get("date") or tweet.get("date", "")
+                if kind == "video":
+                    best = pick_format(media["formats"], quality)
+                    target_ext = "mp3" if audio_only else (video_format or "mp4")
+                    width = best["width"]
+                    height = best["height"]
+                    media_type = media.get("type") or "video"
+                    is_hls = bool(best.get("hls"))
+                    source_ext = "mp4"
+                    needs_conversion = audio_only or target_ext != "mp4"
+                else:
+                    best = None
+                    target_ext = image_format or media["ext"]
+                    width = media["width"]
+                    height = media["height"]
+                    media_type = "photo"
+                    is_hls = False
+                    source_ext = media["ext"]
+                    needs_conversion = (source_ext or "").lower() != target_ext.lower()
+                base = render_template(
+                    template,
+                    username,
+                    media["id"],
+                    title,
+                    date,
+                    width=width,
+                    height=height,
+                    ext=target_ext,
+                    media_type=media_type,
+                )
+                dest = outdir / base.parent / f"{base.name}.{target_ext}"
+                tasks.append(
+                    {
+                        "url": label,
+                        "kind": kind,
+                        "media": media,
+                        "dest": dest,
+                        "label": base.name,
+                        "format": best,
+                        "target_ext": target_ext,
+                        "source_ext": source_ext,
+                        "is_hls": is_hls,
+                        "needs_conversion": needs_conversion,
+                    }
+                )
+                source_task_count += 1
+        if not source_had_media and source_task_count == 0:
+            if source_kind == "user":
+                message = f"no media could be found in recent posts from @{source}"
+            elif thread:
+                message = "no video or image could be found in this thread"
+            elif audio_only:
+                message = "no video could be found in this tweet (--audio-only skips images)"
+            elif images_only:
+                message = "no images could be found in this tweet"
+            elif videos_only:
+                message = "no videos could be found in this tweet"
+            else:
+                message = "no video or image could be found in this tweet"
+            fail(label, message)
+
+    if dry_run:
+        if not json_mode:
+            print()
+        for task in tasks:
+            dest = task["dest"]
+            if skip_existing and dest.exists() and dest.stat().st_size > 0:
+                skipped_files.append(str(dest))
+                if not json_mode:
+                    print(f"  skipped (exists): {dest}")
+            else:
+                planned_files.append(str(dest))
+                if not json_mode:
+                    print(f"  would save: {dest}")
+        if json_mode:
+            summary = {
+                "dry_run": True,
+                "downloaded": 0,
+                "skipped": len(skipped_files),
+                "filtered": 0,
+                "failed": len(failed_urls),
+                "duplicates_skipped": duplicates,
+                "files": [],
+                "skipped_files": skipped_files,
+                "filtered_files": [],
+                "planned": len(planned_files),
+                "planned_files": planned_files,
+                "failed_urls": failed_urls,
+                "errors": errors,
+            }
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        else:
+            print()
+            parts = [f"{len(planned_files)} planned"]
+            if skipped_files:
+                parts.append(f"{len(skipped_files)} skipped")
+            parts.append(f"{len(failed_urls)} failed")
+            print(f"Done: {', '.join(parts)}.")
+            if failed_urls:
+                print("Failed URLs:")
+                for url in failed_urls:
+                    print(f"  {url}")
+        return 1 if failed_urls else 0
 
     parallel = jobs > 1 and len(tasks) > 1
     show_progress = not json_mode and not parallel
+
+    def download_call(url, path, label):
+        kwargs = {
+            "proxy": proxy,
+            "show_progress": show_progress,
+            "quiet": json_mode,
+        }
+        if min_size is not None:
+            kwargs["min_size"] = min_size
+        return download_to(url, path, label, **kwargs)
 
     def process(task):
         dest = task["dest"]
@@ -776,49 +1555,104 @@ def run_batch(urls: list[str], args) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         media = task["media"]
         if task["kind"] == "video":
-            best = pick_format(media["formats"], quality)
-            if audio_only:
-                with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
-                    tmp = Path(tmpdir) / "video.mp4"
-                    download_to(
-                        best["url"],
-                        tmp,
-                        task["label"],
-                        proxy=proxy,
-                        show_progress=show_progress,
-                        quiet=json_mode,
-                    )
-                    convert_to_mp3(tmp, dest)
-            else:
-                download_to(
-                    best["url"],
-                    dest,
-                    task["label"],
-                    proxy=proxy,
-                    show_progress=show_progress,
-                    quiet=json_mode,
-                )
-        else:
-            download_to(
-                media["url"],
-                dest,
-                task["label"],
-                proxy=proxy,
-                show_progress=show_progress,
-                quiet=json_mode,
-            )
+            fmt = task["format"]
+            url = fmt["url"]
+            if task["is_hls"]:
+                if not task["needs_conversion"]:
+                    kwargs = {
+                        "proxy": proxy,
+                        "show_progress": show_progress,
+                        "quiet": json_mode,
+                    }
+                    if min_size is not None:
+                        kwargs["min_size"] = min_size
+                    status = download_hls(url, dest, task["label"], **kwargs)
+                    return status or "downloaded"
+            elif not task["needs_conversion"]:
+                status = download_call(url, dest, task["label"])
+                return status or "downloaded"
+            with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
+                src = Path(tmpdir) / "source.mp4"
+                if task["is_hls"]:
+                    kwargs = {
+                        "proxy": proxy,
+                        "show_progress": show_progress,
+                        "quiet": json_mode,
+                    }
+                    if min_size is not None:
+                        kwargs["min_size"] = min_size
+                    status = download_hls(url, src, task["label"], **kwargs)
+                else:
+                    status = download_call(url, src, task["label"])
+                if status == "filtered":
+                    return "filtered"
+                conv = dest.with_name(dest.stem + ".converting" + dest.suffix)
+                try:
+                    convert_media(src, conv, task["target_ext"])
+                    os.replace(conv, dest)
+                finally:
+                    if conv.exists():
+                        conv.unlink()
+            return "downloaded"
+
+        url = media["url"]
+        if not task["needs_conversion"]:
+            status = download_call(url, dest, task["label"])
+            return status or "downloaded"
+        with tempfile.TemporaryDirectory(dir=outdir) as tmpdir:
+            src_ext = task["source_ext"] or media.get("ext") or "jpg"
+            src = Path(tmpdir) / f"source.{src_ext}"
+            status = download_call(url, src, task["label"])
+            if status == "filtered":
+                return "filtered"
+            conv = dest.with_name(dest.stem + ".converting" + dest.suffix)
+            try:
+                convert_media(src, conv, task["target_ext"])
+                os.replace(conv, dest)
+            finally:
+                if conv.exists():
+                    conv.unlink()
         return "downloaded"
 
     def record(task, status):
         dest = task["dest"]
+        media_id = task["media"]["id"]
         if status == "downloaded":
             downloaded_files.append(str(dest))
+            manifest_record(
+                task["url"],
+                "downloaded",
+                kind=task["kind"],
+                media_id=media_id,
+                dest=str(dest),
+                size=dest.stat().st_size if dest.exists() else None,
+            )
             if not json_mode:
                 print(f"  saved: {dest}")
         elif status == "skipped":
             skipped_files.append(str(dest))
+            manifest_record(
+                task["url"],
+                "skipped",
+                kind=task["kind"],
+                media_id=media_id,
+                dest=str(dest),
+                size=dest.stat().st_size if dest.exists() else None,
+            )
             if not json_mode:
                 print(f"  skipped (exists): {dest}")
+        elif status == "filtered":
+            filtered_files.append(str(dest))
+            manifest_record(
+                task["url"],
+                "filtered",
+                kind=task["kind"],
+                media_id=media_id,
+                dest=str(dest),
+                reason="too small",
+            )
+            if not json_mode:
+                print(f"  skipped (too small): {dest}")
 
     def handle_failure(task, exc):
         fail(task["url"], f"{task['label']}: {exc}")
@@ -843,13 +1677,25 @@ def run_batch(urls: list[str], args) -> int:
             else:
                 record(task, status)
 
+    if manifest_path and not dry_run:
+        try:
+            write_manifest(manifest_path, manifest_entries)
+        except OSError as exc:
+            print(f"warning: could not write manifest: {exc}", file=sys.stderr)
+
     if json_mode:
         summary = {
+            "dry_run": False,
             "downloaded": len(downloaded_files),
             "skipped": len(skipped_files),
+            "filtered": len(filtered_files),
             "failed": len(failed_urls),
+            "duplicates_skipped": duplicates,
             "files": downloaded_files,
             "skipped_files": skipped_files,
+            "filtered_files": filtered_files,
+            "planned": 0,
+            "planned_files": [],
             "failed_urls": failed_urls,
             "errors": errors,
         }
@@ -859,6 +1705,8 @@ def run_batch(urls: list[str], args) -> int:
         parts = [f"{len(downloaded_files)} downloaded"]
         if skipped_files:
             parts.append(f"{len(skipped_files)} skipped")
+        if filtered_files:
+            parts.append(f"{len(filtered_files)} filtered")
         parts.append(f"{len(failed_urls)} failed")
         print(f"Done: {', '.join(parts)}.")
         if failed_urls:
@@ -920,8 +1768,91 @@ def main(argv=None) -> int:
         metavar="TEMPLATE",
         help=(
             "filename template (default: %(default)s); "
-            "placeholders: {username}, {id}, {title}, {date}"
+            "placeholders: {username}, {id}, {title}, {date}, {width}, "
+            "{height}, {ext}, {type}"
         ),
+    )
+    parser.add_argument(
+        "-i",
+        "--input",
+        action="append",
+        type=Path,
+        metavar="FILE",
+        help="read URLs from FILE (one per line; can be repeated)",
+    )
+    parser.add_argument(
+        "--user",
+        action="append",
+        metavar="USERNAME",
+        help="download media from a user's recent posts (e.g. @alice; repeatable)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=parse_limit,
+        default=20,
+        metavar="N",
+        help="max posts to inspect per --user (default: 20)",
+    )
+    parser.add_argument(
+        "--thread",
+        action="store_true",
+        help="download media from all posts in the same conversation thread",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show what would be downloaded without saving files",
+    )
+    parser.add_argument(
+        "--videos-only",
+        action="store_true",
+        help="skip images and download videos only",
+    )
+    parser.add_argument(
+        "--images-only",
+        action="store_true",
+        help="skip videos and download images only",
+    )
+    parser.add_argument(
+        "--min-size",
+        type=parse_size,
+        metavar="SIZE",
+        help="skip files smaller than SIZE (e.g. 500KB, 10MB)",
+    )
+    parser.add_argument(
+        "--format",
+        type=parse_format,
+        metavar="FORMAT",
+        help=(
+            "convert output: video (mp4, mkv, webm, mov, avi), "
+            "image (jpg, png, webp), or mp3 (audio only)"
+        ),
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        metavar="FILE",
+        help="append JSON-lines run history to FILE",
+    )
+    parser.add_argument(
+        "--cookie-file",
+        type=Path,
+        metavar="FILE",
+        help="load X cookies from a Netscape cookies.txt file",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        type=str.lower,
+        choices=("firefox", "chrome", "chromium", "brave", "edge"),
+        metavar="BROWSER",
+        help="load X cookies from a local browser",
+    )
+    parser.add_argument(
+        "--retries",
+        type=parse_limit,
+        default=3,
+        metavar="N",
+        help="retries for rate-limited API requests (default: 3)",
     )
     parser.add_argument(
         "--skip-existing",
@@ -945,11 +1876,42 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.urls and not args.list_formats and sys.stdin.isatty():
+    if args.videos_only and args.images_only:
+        parser.error("--videos-only and --images-only cannot be combined")
+    fmt = args.format
+    audio_only = args.audio_only or fmt == "mp3"
+    if args.audio_only and fmt in VIDEO_FORMATS:
+        parser.error("--audio-only cannot be combined with a video --format")
+    if args.audio_only and fmt in IMAGE_FORMATS:
+        parser.error("--audio-only cannot be combined with an image --format")
+    if audio_only and args.images_only:
+        parser.error("--audio-only cannot be combined with --images-only")
+
+    users = [
+        name.strip().lstrip("@")
+        for name in (args.user or [])
+        if name.strip().lstrip("@")
+    ]
+    raw_chunks = []
+    if args.input:
+        try:
+            raw_chunks.extend(read_input_files(args.input))
+        except XError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    raw_chunks.extend(args.urls)
+
+    if not raw_chunks and not users and not args.list_formats and sys.stdin.isatty():
         return interactive_loop(args)
 
-    urls = collect_urls(args.urls)
-    if not urls:
+    if raw_chunks:
+        urls = collect_urls(raw_chunks)
+    elif not users and not args.list_formats:
+        urls = collect_urls([])
+    else:
+        urls = []
+
+    if not urls and not users:
         print(
             "No X/Twitter URLs found. Pass URLs as arguments or pipe them on stdin.",
             file=sys.stderr,
@@ -957,9 +1919,23 @@ def main(argv=None) -> int:
         return 2
 
     if args.list_formats:
-        return list_formats(urls, args)
+        if not urls:
+            print(
+                "No X/Twitter URLs found. Pass URLs as arguments or pipe them on stdin.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            return list_formats(urls, args)
+        except XError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
-    return run_batch(urls, args)
+    try:
+        return run_batch(urls, args, users=users)
+    except XError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def interactive_loop(args) -> int:

@@ -2,10 +2,13 @@
 """Unit tests for x-tractor."""
 
 import argparse
+import email.message
 import io
 import json
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -85,6 +88,32 @@ def tweet_result(
 
 def payload(result):
     return {"data": {"tweetResult": {"result": result}}}
+
+
+def with_rest_id(result, rest_id):
+    result["rest_id"] = rest_id
+    return result
+
+
+def timeline_payload(results):
+    entries = [
+        {
+            "entryId": f"entry-{index}",
+            "content": {
+                "itemContent": {
+                    "tweet_results": {"result": result},
+                }
+            },
+        }
+        for index, result in enumerate(results)
+    ]
+    return {
+        "data": {
+            "threaded_conversation_with_injections_v2": {
+                "instructions": [{"type": "TimelineAddEntries", "entries": entries}]
+            }
+        }
+    }
 
 
 class UrlParsingTests(unittest.TestCase):
@@ -460,6 +489,669 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(data[0]["ok"])
         self.assertEqual(data[0]["videos"][0]["id"], "1001")
         self.assertEqual(data[0]["images"], [])
+
+
+class NewFormatTests(unittest.TestCase):
+    def test_video_formats_hls_fallback(self):
+        formats = xtractor.video_formats(
+            [
+                {
+                    "content_type": "application/x-mpegURL",
+                    "url": "https://video.twimg.com/pl.m3u8",
+                }
+            ]
+        )
+        self.assertEqual(len(formats), 1)
+        self.assertEqual(formats[0]["id"], "hls")
+        self.assertTrue(formats[0]["hls"])
+
+    def test_parse_size(self):
+        self.assertEqual(xtractor.parse_size("500"), 500)
+        self.assertEqual(xtractor.parse_size("500kb"), 500 * 1024)
+        self.assertEqual(xtractor.parse_size("1.5MB"), int(1.5 * 1024 ** 2))
+        self.assertEqual(xtractor.parse_size("2GB"), 2 * 1024 ** 3)
+        with self.assertRaises(argparse.ArgumentTypeError):
+            xtractor.parse_size("huge")
+
+    def test_parse_format(self):
+        self.assertEqual(xtractor.parse_format("MKV"), "mkv")
+        self.assertEqual(xtractor.parse_format(".jpeg"), "jpg")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            xtractor.parse_format("mpv")
+
+
+class NewTemplateTests(unittest.TestCase):
+    def test_validate_new_placeholders(self):
+        self.assertEqual(
+            xtractor.validate_template("{width}x{height}-{ext}-{type}"),
+            "{width}x{height}-{ext}-{type}",
+        )
+        with self.assertRaises(argparse.ArgumentTypeError):
+            xtractor.validate_template("{nope}")
+
+    def test_render_new_placeholders(self):
+        rendered = xtractor.render_template(
+            "{width}x{height}/{type}/{id}.{ext}",
+            "alice",
+            "1",
+            "clip",
+            "2020-01-02",
+            width=1280,
+            height=720,
+            ext="mkv",
+            media_type="video",
+        )
+        self.assertEqual(rendered, Path("1280x720/video/1.mkv"))
+
+
+class TimelineParsingTests(unittest.TestCase):
+    def test_extract_timeline_results_dedupes(self):
+        first = with_rest_id(
+            tweet_result(user="alice", text="one", media=[video_media(media_id="1001")]),
+            "111",
+        )
+        second = with_rest_id(
+            tweet_result(user="bob", text="two", media=[photo_media(media_id="2002")]),
+            "222",
+        )
+        results = xtractor.extract_timeline_results(
+            timeline_payload([first, second, first])
+        )
+        self.assertEqual([xtractor._result_key(result) for result in results], ["111", "222"])
+
+    def test_extract_user_timeline_results_nested(self):
+        result = with_rest_id(
+            tweet_result(user="alice", text="one", media=[video_media(media_id="1001")]),
+            "111",
+        )
+        payload_data = {
+            "data": {
+                "user_result_by_screen_name": {
+                    "result": {
+                        "profile_with_replies_timeline_v2": {
+                            "timeline": {
+                                "instructions": [
+                                    {
+                                        "entries": [
+                                            {
+                                                "content": {
+                                                    "itemContent": {
+                                                        "tweet_results": {
+                                                            "result": result
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        results = xtractor.extract_timeline_results(payload_data)
+        self.assertEqual([xtractor._result_key(item) for item in results], ["111"])
+
+    def test_parse_timeline_tweets_skips_media_less(self):
+        first = with_rest_id(
+            tweet_result(user="alice", text="one", media=[video_media(media_id="1001")]),
+            "111",
+        )
+        empty = with_rest_id(tweet_result(user="bob", text="nothing"), "222")
+        tweets = xtractor.parse_timeline_tweets([first, empty], "111")
+        self.assertEqual(len(tweets), 1)
+        self.assertEqual(tweets[0]["screen_name"], "alice")
+        self.assertEqual(tweets[0]["videos"][0]["id"], "1001")
+
+    def test_fetch_thread_and_user_variables(self):
+        result = with_rest_id(
+            tweet_result(user="alice", text="one", media=[video_media(media_id="1001")]),
+            "111",
+        )
+        payload_data = timeline_payload([result])
+        client = xtractor.XClient()
+        with mock.patch.object(client, "_graphql_get", return_value=payload_data) as get:
+            results = client.fetch_thread("111")
+        self.assertEqual(len(results), 1)
+        variables = get.call_args[0][1]
+        self.assertEqual(variables["focalTweetId"], "111")
+        self.assertIs(variables[xtractor.RELAY_PROVIDED_VARS[0]], False)
+
+        with mock.patch.object(client, "_graphql_get", return_value=payload_data) as get:
+            results = client.fetch_user_tweets("@alice", limit=3)
+        self.assertEqual(len(results), 1)
+        variables = get.call_args[0][1]
+        self.assertEqual(variables["screenName"], "alice")
+        self.assertEqual(variables["count"], 3)
+
+
+class CookieTests(unittest.TestCase):
+    def test_load_cookie_file(self):
+        now = int(time.time())
+        lines = [
+            f"#HttpOnly_.x.com\tTRUE\t/\tTRUE\t{now + 3600}\tauth_token\tabc",
+            ".twitter.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf",
+            ".example.com\tTRUE\t/\tTRUE\t0\tfoo\tbar",
+            f".x.com\tTRUE\t/\tTRUE\t{now - 10}\tstale\told",
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cookies.txt"
+            path.write_text("\n".join(lines) + "\n")
+            cookie = xtractor.load_cookie_file(path)
+        self.assertEqual(cookie, "auth_token=abc; ct0=csrf")
+
+    def test_cookies_from_browser_firefox(self):
+        now = int(time.time())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Path(tmpdir) / "cookies.sqlite"
+            conn = sqlite3.connect(str(db))
+            conn.execute(
+                "CREATE TABLE moz_cookies (host TEXT, name TEXT, value TEXT, expiry INTEGER)"
+            )
+            conn.executemany(
+                "INSERT INTO moz_cookies VALUES (?, ?, ?, ?)",
+                [
+                    (".x.com", "auth_token", "abc", now + 3600),
+                    (".twitter.com", "ct0", "csrf", 0),
+                    (".example.com", "other", "no", 0),
+                    (".x.com", "stale", "old", now - 10),
+                ],
+            )
+            conn.commit()
+            conn.close()
+            with mock.patch.object(xtractor, "_browser_db_paths", return_value=[db]):
+                cookie = xtractor.cookies_from_browser("firefox")
+        self.assertEqual(cookie, "auth_token=abc; ct0=csrf")
+
+    def test_build_client_cookie_file_and_retries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cookies.txt"
+            path.write_text(
+                f".x.com\tTRUE\t/\tTRUE\t{int(time.time()) + 3600}\tauth_token\tabc\n"
+                ".x.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf\n"
+            )
+            args = SimpleNamespace(
+                proxy="http://127.0.0.1:9",
+                cookie=None,
+                cookie_file=path,
+                cookies_from_browser=None,
+                retries=2,
+            )
+            client = xtractor.build_client(args)
+        self.assertTrue(client.authenticated)
+        self.assertEqual(client.csrf_token, "csrf")
+        self.assertEqual(client.max_retries, 2)
+
+
+class DownloadBehaviourTests(unittest.TestCase):
+    def test_rate_limit_delay(self):
+        self.assertEqual(
+            xtractor.rate_limit_delay({"x-rate-limit-reset": "1000"}, 0, now=905), 95
+        )
+        self.assertEqual(xtractor.rate_limit_delay({}, 0), 1)
+        self.assertEqual(xtractor.rate_limit_delay({}, 1), 2)
+
+    def test_client_retries_on_429(self):
+        client = xtractor.XClient(max_retries=2)
+        headers = email.message.Message()
+        headers["x-rate-limit-reset"] = str(int(time.time()) + 2)
+        error = xtractor.urllib.error.HTTPError(
+            "https://example.com", 429, "Too Many Requests", headers, io.BytesIO(b"{}")
+        )
+        response = SimpleNamespace(headers={}, read=lambda: b"{}")
+        client.opener = mock.Mock()
+        client.opener.open = mock.Mock(side_effect=[error, response])
+        with mock.patch.object(xtractor.time, "sleep") as sleep:
+            result = client._open("https://example.com/test")
+        self.assertIs(result, response)
+        sleep.assert_called_once()
+
+    def test_resume_partial_download(self):
+        class FakeResponse:
+            status = 206
+            headers = {"Content-Length": "3", "Content-Range": "bytes 3-5/6"}
+
+            def __init__(self):
+                self._chunks = [b"def"]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class FakeOpener:
+            def __init__(self):
+                self.requests = []
+
+            def open(self, request, timeout=30):
+                self.requests.append(request)
+                return FakeResponse()
+
+        opener = FakeOpener()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "clip.mp4"
+            part = dest.with_name(dest.name + ".part")
+            part.write_bytes(b"abc")
+            with mock.patch.object(
+                xtractor.urllib.request, "build_opener", return_value=opener
+            ):
+                status = xtractor.download_to(
+                    "https://example.com/clip.mp4", dest, "clip", show_progress=False
+                )
+            self.assertIsNone(status)
+            self.assertEqual(dest.read_bytes(), b"abcdef")
+            self.assertFalse(part.exists())
+            self.assertEqual(opener.requests[0].get_header("Range"), "bytes=3-")
+
+    def test_min_size_filter(self):
+        class FakeResponse:
+            status = 200
+            headers = {"Content-Length": "5"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return b"12345"
+
+        class FakeOpener:
+            def open(self, request, timeout=30):
+                return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "small.jpg"
+            with mock.patch.object(
+                xtractor.urllib.request, "build_opener", return_value=FakeOpener()
+            ):
+                status = xtractor.download_to(
+                    "https://example.com/small.jpg",
+                    dest,
+                    "small",
+                    show_progress=False,
+                    min_size=10,
+                )
+            self.assertEqual(status, "filtered")
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+
+class FakeThreadClient(FakeClient):
+    def __init__(self, results):
+        super().__init__({})
+        self.results = results
+        self.thread_id = None
+
+    def fetch_thread(self, tweet_id):
+        self.thread_id = tweet_id
+        return self.results
+
+
+class FakeUserClient(FakeClient):
+    def __init__(self, results):
+        super().__init__({})
+        self.results = results
+        self.calls = []
+
+    def fetch_user_tweets(self, username, limit=20):
+        self.calls.append((username, limit))
+        return self.results
+
+
+class ExpandedBatchTests(unittest.TestCase):
+    def make_payloads(self):
+        return {
+            "111": payload(
+                tweet_result(
+                    user="alice",
+                    text="first",
+                    media=[video_media(media_id="1001")],
+                )
+            ),
+            "222": payload(
+                tweet_result(
+                    user="bob",
+                    text="second",
+                    media=[photo_media(media_id="2002")],
+                )
+            ),
+        }
+
+    def fake_download(self, url, dest, label, proxy=None, show_progress=True, quiet=False):
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(b"data")
+
+    def test_dry_run_json_plans_without_download(self):
+        client = FakeClient(self.make_payloads())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to") as download, \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, template="{username}/{id}", dry_run=True),
+                )
+            download.assert_not_called()
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertTrue(summary["dry_run"])
+            self.assertEqual(summary["planned"], 1)
+            dest = Path(tmpdir) / "alice" / "1001.mp4"
+            self.assertEqual(summary["planned_files"], [str(dest.resolve())])
+            self.assertFalse(dest.exists())
+
+    def test_manifest_writes_json_lines(self):
+        client = FakeClient(self.make_payloads())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest = Path(tmpdir) / "history.jsonl"
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(
+                        tmpdir,
+                        template="{username}/{id}",
+                        manifest=manifest,
+                    ),
+                )
+            self.assertEqual(rc, 0)
+            entries = [json.loads(line) for line in manifest.read_text().splitlines()]
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry["status"], "downloaded")
+            self.assertEqual(entry["media_id"], "1001")
+            self.assertEqual(entry["size"], 4)
+            self.assertTrue(entry["dest"].endswith("1001.mp4"))
+
+    def test_manifest_not_written_in_dry_run(self):
+        client = FakeClient(self.make_payloads())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest = Path(tmpdir) / "history.jsonl"
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, dry_run=True, manifest=manifest),
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(manifest.exists())
+
+    def test_videos_only_and_images_only_filters(self):
+        client = FakeClient(self.make_payloads())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111", "https://x.com/bob/status/222"],
+                    batch_args(tmpdir, template="{username}/{id}", videos_only=True),
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["downloaded"], 1)
+            self.assertTrue((Path(tmpdir) / "alice" / "1001.mp4").exists())
+            self.assertFalse((Path(tmpdir) / "bob" / "2002.jpg").exists())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111", "https://x.com/bob/status/222"],
+                    batch_args(tmpdir, template="{username}/{id}", images_only=True),
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["downloaded"], 1)
+            self.assertFalse((Path(tmpdir) / "alice" / "1001.mp4").exists())
+            self.assertTrue((Path(tmpdir) / "bob" / "2002.jpg").exists())
+
+    def test_min_size_filtered_summary(self):
+        client = FakeClient(self.make_payloads())
+
+        def filtered_download(url, dest, label, proxy=None, show_progress=True, quiet=False, min_size=None):
+            self.assertEqual(min_size, 1024)
+            return "filtered"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=filtered_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, template="{username}/{id}", min_size=1024),
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["filtered"], 1)
+            self.assertEqual(summary["downloaded"], 0)
+            self.assertEqual(len(summary["filtered_files"]), 1)
+
+    def test_dedupe_media_ids_across_urls(self):
+        result = tweet_result(
+            user="alice", text="same", media=[video_media(media_id="1001")]
+        )
+        client = FakeClient({"111": payload(result), "222": payload(result)})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111", "https://x.com/alice/status/222"],
+                    batch_args(tmpdir, template="{username}/{id}"),
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["downloaded"], 1)
+            self.assertEqual(summary["duplicates_skipped"], 1)
+
+    def test_video_conversion_and_template_placeholders(self):
+        client = FakeClient(self.make_payloads())
+        conversions = []
+
+        def fake_convert(src, dest, target):
+            conversions.append((Path(src).suffix, Path(dest).suffix, target))
+            Path(dest).write_bytes(b"converted")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    mock.patch.object(xtractor, "convert_media", side_effect=fake_convert), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(
+                        tmpdir,
+                        template="{username}/{id}-{ext}-{type}-{width}x{height}",
+                        format="mkv",
+                    ),
+                )
+            self.assertEqual(rc, 0)
+            dest = Path(tmpdir) / "alice" / "1001-mkv-video-1280x720.mkv"
+            self.assertTrue(dest.exists())
+            self.assertEqual(conversions, [(".mp4", ".mkv", "mkv")])
+
+    def test_image_format_conversion_leaves_video_alone(self):
+        client = FakeClient(self.make_payloads())
+        conversions = []
+
+        def fake_convert(src, dest, target):
+            conversions.append((Path(src).suffix, Path(dest).suffix, target))
+            Path(dest).write_bytes(b"converted")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    mock.patch.object(xtractor, "convert_media", side_effect=fake_convert), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111", "https://x.com/bob/status/222"],
+                    batch_args(tmpdir, template="{username}/{id}", format="png"),
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((Path(tmpdir) / "alice" / "1001.mp4").exists())
+            self.assertTrue((Path(tmpdir) / "bob" / "2002.png").exists())
+            self.assertEqual(conversions, [(".jpg", ".png", "png")])
+
+    def test_format_mp3_audio_only(self):
+        client = FakeClient(self.make_payloads())
+        conversions = []
+
+        def fake_convert(src, dest, target):
+            conversions.append(target)
+            Path(dest).write_bytes(b"audio")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    mock.patch.object(xtractor, "convert_media", side_effect=fake_convert), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, template="{username}/{id}-{ext}", format="mp3"),
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((Path(tmpdir) / "alice" / "1001-mp3.mp3").exists())
+            self.assertEqual(conversions, ["mp3"])
+
+    def test_hls_fallback_download(self):
+        hls_media = {
+            "id_str": "999",
+            "type": "video",
+            "video_info": {
+                "variants": [
+                    {
+                        "content_type": "application/x-mpegURL",
+                        "url": "https://video.twimg.com/pl.m3u8",
+                    }
+                ]
+            },
+        }
+        result = tweet_result(user="alice", text="hls", media=[hls_media])
+        client = FakeClient({"111": payload(result)})
+
+        def fake_hls(url, dest, label, proxy=None, show_progress=True, quiet=False, min_size=None):
+            Path(dest).write_bytes(b"hls-data")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_hls", side_effect=fake_hls), \
+                    mock.patch.object(xtractor, "download_to") as download, \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, template="{username}/{id}"),
+                )
+            download.assert_not_called()
+            self.assertEqual(rc, 0)
+            self.assertTrue((Path(tmpdir) / "alice" / "999.mp4").exists())
+
+    def test_thread_batch(self):
+        first = with_rest_id(
+            tweet_result(user="alice", text="one", media=[video_media(media_id="1001")]),
+            "111",
+        )
+        second = with_rest_id(
+            tweet_result(user="bob", text="two", media=[photo_media(media_id="2002")]),
+            "222",
+        )
+        client = FakeThreadClient([first, second])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    ["https://x.com/alice/status/111"],
+                    batch_args(tmpdir, template="{username}/{id}", thread=True),
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(client.thread_id, "111")
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["downloaded"], 2)
+            self.assertTrue((Path(tmpdir) / "alice" / "1001.mp4").exists())
+            self.assertTrue((Path(tmpdir) / "bob" / "2002.jpg").exists())
+
+    def test_user_batch(self):
+        first = with_rest_id(
+            tweet_result(user="alice", text="one", media=[video_media(media_id="1001")]),
+            "111",
+        )
+        second = with_rest_id(
+            tweet_result(user="alice", text="two", media=[photo_media(media_id="2002")]),
+            "222",
+        )
+        client = FakeUserClient([first, second])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to", side_effect=self.fake_download), \
+                    redirect_stdout(out):
+                rc = xtractor.run_batch(
+                    [],
+                    batch_args(tmpdir, template="{username}/{id}", limit=5),
+                    users=["alice"],
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(client.calls, [("alice", 5)])
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["downloaded"], 2)
+
+
+class CliTests(unittest.TestCase):
+    def test_main_input_file_and_dry_run(self):
+        result = tweet_result(
+            user="alice", text="one", media=[video_media(media_id="1001")]
+        )
+        client = FakeClient({"111": payload(result)})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            input_file = Path(tmpdir) / "urls.txt"
+            input_file.write_text("https://x.com/alice/status/111\n")
+            output = Path(tmpdir) / "out"
+            out = io.StringIO()
+            with mock.patch.object(xtractor, "build_client", return_value=client), \
+                    mock.patch.object(xtractor, "download_to") as download, \
+                    redirect_stdout(out):
+                rc = xtractor.main(
+                    ["-i", str(input_file), "--dry-run", "--json", "-o", str(output)]
+                )
+            download.assert_not_called()
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["planned"], 1)
+
+    def test_read_input_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "links.txt"
+            path.write_text("https://x.com/alice/status/1\n")
+            self.assertEqual(xtractor.read_input_files([path]), ["https://x.com/alice/status/1\n"])
+
+    def test_pyproject_version_matches(self):
+        text = (
+            Path(__file__).resolve().parent.parent / "pyproject.toml"
+        ).read_text()
+        self.assertIn(f'version = "{xtractor.__version__}"', text)
 
 
 if __name__ == "__main__":

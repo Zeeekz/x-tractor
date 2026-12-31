@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "x-tractor"
+version = "2.0.0"
+description = "Download videos and images from X/Twitter posts without Premium."
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Zeekz" }]
+keywords = ["x", "twitter", "downloader", "video", "images"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.12",
+    "Environment :: Console",
+]
+
+[project.scripts]
+xtractor = "xtractor:main"
+
+[tool.setuptools]
+py-modules = ["xtractor"]
